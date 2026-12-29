@@ -1,30 +1,27 @@
-import { type ComponentProps, useEffect, useState } from "react";
+import { memo, type ComponentProps } from "react";
 
+import { cn } from "../../lib/utils";
 import { Initial } from "../Initial";
-import { readPicture, usePictureHash } from "../links";
-
-type Props = ComponentProps<typeof Initial>;
+import { dropPicture, usePicture } from "../links";
 
 /** Only show a picture when we know the person's key. Names can be shared. */
-export function Avatar({ person, ...props }: Props & { person: string | undefined }) {
-  const hash = usePictureHash(person);
-  return hash ? <Picture key={hash} hash={hash} {...props} /> : <Initial {...props} />;
-}
-
-function Picture({ hash, ...props }: Props & { hash: string }) {
-  const [src, setSrc] = useState<string | null>(null);
-  useEffect(() => {
-    void readPicture(hash).then(setSrc);
-  }, [hash]);
-  if (!src) return <Initial {...props} />;
+export const Avatar = memo(function Avatar({
+  person,
+  ...props
+}: ComponentProps<typeof Initial> & { person: string | undefined }) {
+  const picture = usePicture(person);
+  if (picture === null) return <Initial {...props} />;
   return (
     <img
-      src={src}
+      src={picture}
+      decoding="async"
+      // Their name is always beside it.
       alt=""
       draggable={false}
-      className={props.className}
+      // Another version of the app may send one that is not square.
+      className={cn("object-cover", props.className)}
       style={props.asleep ? { filter: "grayscale(1)", opacity: 0.45 } : undefined}
-      onError={() => setSrc(null)}
+      onError={() => dropPicture(picture)}
     />
   );
-}
+});

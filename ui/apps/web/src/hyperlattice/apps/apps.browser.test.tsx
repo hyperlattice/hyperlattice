@@ -186,11 +186,13 @@ it("adds an app on offer or a web address, and opens it", async () => {
 
   await userEvent.click(page.getByRole("button", { name: "Add an app" }));
   const address = page.getByRole("textbox", { name: "Web address" });
+  await userEvent.fill(address, "   ");
+  await expect.element(page.getByRole("button", { name: "Add", exact: true })).toBeDisabled();
   await userEvent.fill(address, "nonsense");
   await userEvent.keyboard("{Enter}");
   await expect.element(page.getByRole("alert")).toHaveTextContent("This is not a web address.");
   await expect.element(address).toHaveValue("nonsense");
-  await userEvent.fill(address, "board.example.com");
+  await userEvent.fill(address, "  board.example.com  ");
   await userEvent.keyboard("{Enter}");
   await expect.element(page.getByRole("heading", { name: "board.example.com" })).toBeVisible();
   expect(asked("open_app").map(({ id }) => id)).toEqual(["devin", "web-1"]);

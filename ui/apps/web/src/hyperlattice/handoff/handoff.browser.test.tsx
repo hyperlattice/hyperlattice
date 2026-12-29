@@ -299,6 +299,11 @@ it("lets someone who only watches write to the owner", async () => {
   await using _ = await render(<WatchingBar sources={sources} thread={theirs} />);
   await userEvent.click(button("Suggest a message"));
   await expect.element(button("Send")).toBeDisabled();
+  await userEvent.fill(field("Suggestion for Sam"), "😀".repeat(3001));
+  await expect.element(page.getByText("1 character too long")).toBeVisible();
+  await expect.element(button("Send")).toBeDisabled();
+  await userEvent.fill(field("Suggestion for Sam"), "😀".repeat(3000));
+  await expect.element(button("Send")).toBeEnabled();
   await userEvent.fill(field("Suggestion for Sam"), "Use WebGL");
   await userEvent.click(button("Send"));
   await vi.waitFor(() => expect(told()).toHaveLength(1));

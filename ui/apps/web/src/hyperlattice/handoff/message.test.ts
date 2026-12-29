@@ -3,12 +3,14 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   appended,
+  clip,
   continuePrompt,
   handoffText,
   MAX_BRIEF,
   MAX_MESSAGE,
   MAX_NOTE,
   MAX_SUGGESTION,
+  over,
   readMessage,
   suggestionText,
 } from "./message";
@@ -113,6 +115,19 @@ describe("other messages stay text", () => {
   ])("%s", (_, text) => {
     expect(readMessage(text)).toBeNull();
   });
+});
+
+it("clips between code points and only adds an ellipsis if something was cut", () => {
+  expect(clip("a😀b", 3)).toBe("a😀b");
+  expect(clip("a😀b".repeat(10000), 3)).toBe("a😀…");
+  expect(clip("a bcd", 3)).toBe("a…");
+});
+
+it("counts characters as the daemon does", () => {
+  expect(over("abc", 3)).toBe(0);
+  expect(over("abcde", 3)).toBe(2);
+  expect(over("😀😀😀", 3)).toBe(0);
+  expect(over("😀😀😀😀", 3)).toBe(1);
 });
 
 describe("the composer", () => {

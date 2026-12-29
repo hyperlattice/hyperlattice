@@ -10,23 +10,25 @@ function rowOf(column: Element, place: readonly string[]) {
 
 /**
  * Shows the first of these places at the top. `load` gets an older part of the thread, for when the
- * timeline starts after it. Says no if none can be shown.
+ * timeline starts after it. Says no if none can be shown, or if it was stopped before.
  */
 export async function showFirst(
   column: Element,
   places: readonly (readonly string[])[],
-  load: ((message: string) => Promise<void>) | null,
+  load: ((message: string) => Promise<boolean>) | null,
+  stopped: AbortSignal,
 ): Promise<boolean> {
   const [first] = places;
   if (!first) return false;
   if (load && first[0] !== undefined && rowOf(column, first) === undefined) {
-    await load(first[0]);
+    const loaded = await load(first[0]);
     const view = column.ownerDocument.defaultView ?? window;
-    const end = Date.now() + PAINT_MS;
-    while (rowOf(column, first) === undefined && Date.now() < end) {
+    const end = loaded ? Date.now() + PAINT_MS : 0;
+    while (!stopped.aborted && rowOf(column, first) === undefined && Date.now() < end) {
       await new Promise((painted) => view.setTimeout(painted, 50));
     }
   }
+  if (stopped.aborted) return false;
   const timeline = timelineIn(column);
   for (const place of places) {
     const row = rowOf(column, place);

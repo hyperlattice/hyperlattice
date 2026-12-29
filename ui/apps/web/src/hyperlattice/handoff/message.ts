@@ -19,13 +19,24 @@ const HANDOFF = "**Handoff from Hyperlattice**";
 const SUGGESTION = "**Suggestion for a thread**";
 const OPEN = "Open the thread";
 
-const count = (text: string) => [...text].length;
+/** Count code points without making an array the size of a paste. */
+export function over(text: string, most: number) {
+  if (text.length <= most) return 0;
+  let count = 0;
+  for (const _ of text) count++;
+  return Math.max(0, count - most);
+}
 
 /** Cuts between characters, and says that it did. */
 export function clip(text: string, most: number) {
-  if (text.length <= most || count(text) <= most) return text;
-  const kept = [...text].slice(0, Math.max(0, most - 1)).join("");
-  return `${kept.trimEnd()}…`;
+  if (text.length <= most) return text;
+  let count = 0;
+  let end = 0;
+  for (const character of text) {
+    if (++count > most) return `${text.slice(0, end).trimEnd()}…`;
+    if (count < most) end += character.length;
+  }
+  return text;
 }
 
 export const oneLine = (text: string, most: number) => clip(text.replace(/\s+/g, " ").trim(), most);
@@ -92,7 +103,9 @@ const REPOSITORY = /^Repository: ([\w.-]+(?::\d+)?(?:\/[\w.~-]+)+)$/m;
  * nothing in here is known to be true. `null` for every other message.
  */
 export function readMessage(text: string): Received | null {
-  if (text.length > 2 * MAX_MESSAGE || count(text) > MAX_MESSAGE) return null;
+  // Every message in a conversation comes through here, and nearly all end at this line.
+  if (!text.startsWith(HANDOFF) && !text.startsWith(SUGGESTION)) return null;
+  if (text.length > 2 * MAX_MESSAGE || over(text, MAX_MESSAGE) > 0) return null;
   const gap = text.indexOf("\n\n");
   if (gap === -1) return null;
   const [first, second, ...rest] = text.slice(0, gap).split("\n");

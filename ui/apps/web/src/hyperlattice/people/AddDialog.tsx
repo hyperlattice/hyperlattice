@@ -17,7 +17,15 @@ import { ToggleGroup, ToggleGroupItem } from "../../components/ui/toggle-group";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { cn } from "../../lib/utils";
 import { Initial } from "../Initial";
-import { type Access, device, type Invite, type Offer, useAction, useLinks } from "../links";
+import {
+  type Access,
+  describe,
+  device,
+  type Invite,
+  type Offer,
+  useAction,
+  useLinks,
+} from "../links";
 import { Avatar } from "./Avatar";
 import { PicturePicker } from "./PicturePicker";
 import {
@@ -30,7 +38,7 @@ import {
   useOwnAgents,
   useOwnProjects,
 } from "./parts";
-import { sayList, shortName } from "./sharing";
+import { sayInvite, shortName } from "./sharing";
 
 type Side = "invite" | "join";
 type Gives = Exclude<Access, "none">;
@@ -57,7 +65,12 @@ export function YourName() {
           placeholder="What others call you"
           onChange={(event) => setName(event.currentTarget.value)}
           onBlur={save}
-          onKeyDown={(event) => event.key === "Enter" && save()}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter") return;
+            // The field may be in the form that accepts an invitation. This is not a yes to that.
+            event.preventDefault();
+            save();
+          }}
         />
         <Problem>{problem}</Problem>
         <PicturePicker />
@@ -129,8 +142,11 @@ const WHO = [
   },
 ] satisfies { gives: Gives; Icon: typeof UsersIcon; title: string; detail: string }[];
 
+const sayTime = (time: string) =>
+  new Date(time).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
+
 function InviteSide({ top, first }: { top: ReactNode; first: Gives }) {
-  const { links } = useLinks();
+  const { links, problem: unreachable } = useLinks();
   const [gives, setGives] = useState<Gives>(first);
   const [ai, setAi] = useState<string[]>([]);
   const [projects, setProjects] = useState<string[]>([]);
@@ -139,26 +155,33 @@ function InviteSide({ top, first }: { top: ReactNode; first: Gives }) {
   const { busy, problem, run } = useAction();
   const seen = useOwnProjects().filter(({ id }) => projects.includes(id));
   const lent = (useOwnAgents() ?? []).filter(({ id, refusal }) => !refusal && ai.includes(id));
-  const summary = [
-    seen.length === 0
-      ? "They see none of your threads yet."
-      : `They see ${past ? "all" : "new"} threads in ${sayList(seen.map(({ title }) => title))}.`,
-    lent.length === 0
-      ? "They can use nothing, they only watch."
-      : `They can use ${sayList(lent.map(({ name }) => name))} on your account.`,
-  ];
+  const summary = sayInvite(
+    seen.map(({ title }) => title),
+    past,
+    lent.map(({ name }) => name),
+  );
 
   if (created?.invite.link) {
     const { invite } = created;
+    const open =
+      busy || unreachable !== null || links?.invites.some(({ id }) => id === invite.id) === true;
     return (
       <DialogPanel>
         {top}
-        <Hint>
-          {invite.access === "owner"
-            ? "Open it on your other device. It gives full control, so send it to nobody."
-            : "Send this link privately. In Hyperlattice they can open Add people, choose “I have a link” and paste it."}
-        </Hint>
-        <CopyLink link={created.invite.link} />
+        {open ? (
+          <>
+            <Hint>
+              {invite.access === "owner"
+                ? "Open it on your other device. It gives full control, so send it to nobody."
+                : "Send this link privately. In Hyperlattice they can open Add people, choose “I have a link” and paste it."}
+            </Hint>
+            <CopyLink link={created.invite.link} />
+          </>
+        ) : (
+          <p role="status" className="text-sm">
+            This link was used or has expired. Look under People to see who connected.
+          </p>
+        )}
         {invite.access === "guest" ? (
           <ul className="space-y-1 rounded-lg border border-border/65 p-3 text-sm">
             {created.summary.map((line) => (
@@ -171,28 +194,29 @@ function InviteSide({ top, first }: { top: ReactNode; first: Gives }) {
             </li>
           </ul>
         ) : null}
-        <Hint>
-          Works once, until{" "}
-          {new Date(invite.expires_at).toLocaleString([], {
-            weekday: "short",
-            hour: "numeric",
-            minute: "2-digit",
-          })}
-          . Keep this computer on.
-        </Hint>
-        <Problem>{problem}</Problem>
-        <Button
-          variant="outline"
-          disabled={busy}
-          onClick={() =>
-            void run(async () => {
-              await device.withdraw(invite.id);
-              setCreated(null);
-            })
-          }
-        >
-          Withdraw link
-        </Button>
+        {open ? (
+          <>
+            <Hint>Works once, until {sayTime(invite.expires_at)}. Keep this computer on.</Hint>
+            <Problem>{problem}</Problem>
+            <Button
+              variant="outline"
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  await device.withdraw(invite.id);
+                  setCreated(null);
+                })
+              }
+            >
+              {busy ? "Withdrawing…" : "Withdraw link"}
+            </Button>
+          </>
+        ) : (
+          // Withdrawing it now would not disconnect whoever used it.
+          <Button variant="outline" onClick={() => setCreated(null)}>
+            Create another link
+          </Button>
+        )}
       </DialogPanel>
     );
   }
@@ -257,8 +281,13 @@ function InviteSide({ top, first }: { top: ReactNode; first: Gives }) {
           <ul className="divide-y divide-border/65 border-border/65 border-t">
             {links.invites.map((open) => (
               <li key={open.id} className="flex items-center gap-2 py-2 text-sm">
-                <span className="min-w-0 flex-1 truncate">
-                  Open link for {open.access === "owner" ? "your own device" : "someone else"}
+                <span className="min-w-0 flex-1">
+                  <span className="block">
+                    Open link for {open.access === "owner" ? "your own device" : "someone else"}
+                  </span>
+                  <span className="block text-muted-foreground text-xs">
+                    Works until {sayTime(open.expires_at)}
+                  </span>
                 </span>
                 <Button
                   size="sm"
@@ -313,28 +342,45 @@ function InviteSide({ top, first }: { top: ReactNode; first: Gives }) {
 }
 
 function CopyLink({ link }: { link: string }) {
-  const { copyToClipboard, isCopied } = useCopyToClipboard();
+  const [failed, setFailed] = useState(false);
+  const { copyToClipboard, isCopied } = useCopyToClipboard({
+    onCopy: () => setFailed(false),
+    onError: () => setFailed(true),
+  });
   return (
-    <button
-      type="button"
-      aria-label="Copy the link"
-      onClick={() => copyToClipboard(link)}
-      className="group flex w-full cursor-pointer items-center gap-3 rounded-lg border border-border/65 bg-muted/40 px-3 py-2 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
-    >
-      <span className="min-w-0 flex-1 truncate font-mono text-sm">{link}</span>
-      {isCopied ? (
-        <CheckIcon className="size-4 shrink-0 text-success-foreground" />
-      ) : (
-        <CopyIcon className="size-4 shrink-0 text-muted-foreground group-hover:text-foreground" />
-      )}
-    </button>
+    <div className="space-y-2">
+      <button
+        type="button"
+        // The button that made the link is gone.
+        autoFocus
+        aria-label="Copy the link"
+        onClick={() => copyToClipboard(link)}
+        className="group flex w-full cursor-pointer items-center gap-3 rounded-lg border border-border/65 bg-muted/40 px-3 py-2 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <span className="min-w-0 flex-1 truncate font-mono text-sm">{link}</span>
+        {isCopied ? (
+          <CheckIcon className="size-4 shrink-0 text-success-foreground" />
+        ) : (
+          <CopyIcon className="size-4 shrink-0 text-muted-foreground group-hover:text-foreground" />
+        )}
+      </button>
+      <span role="status" className="sr-only">
+        {isCopied ? "Copied" : null}
+      </span>
+      {failed ? (
+        <>
+          <Problem>Couldn’t copy the link. Select it here and copy it yourself.</Problem>
+          <p className="select-all wrap-anywhere font-mono text-xs">{link}</p>
+        </>
+      ) : null}
+    </div>
   );
 }
 
 function JoinSide({ top, given, close }: { top: ReactNode; given: string; close: () => void }) {
   const [link, setLink] = useState(given);
   const [offer, setOffer] = useState<Offer | null>(null);
-  const [unreadable, setUnreadable] = useState(false);
+  const [unreadable, setUnreadable] = useState<string | null>(null);
   const [mutual, setMutual] = useState(false);
   const [ai, setAi] = useState<string[]>([]);
   const [joined, setJoined] = useState<Offer | null>(null);
@@ -346,11 +392,12 @@ function JoinSide({ top, given, close }: { top: ReactNode; given: string; close:
   useEffect(() => {
     let current = true;
     setOffer(null);
-    setUnreadable(false);
+    setUnreadable(null);
     if (link.trim() === "") return;
     device.read(link.trim()).then(
       (read) => current && setOffer(read),
-      () => current && setUnreadable(true),
+      // Not always the link's fault: the daemon may not answer.
+      (error: unknown) => current && setUnreadable(describe(error)),
     );
     return () => {
       current = false;
@@ -362,7 +409,7 @@ function JoinSide({ top, given, close }: { top: ReactNode; given: string; close:
     return (
       <>
         <DialogPanel>
-          <p role="status" className="font-medium text-sm">
+          <p role="status" className="wrap-anywhere font-medium text-sm">
             You're connected with {joined.person}
           </p>
           <Hint>
@@ -409,12 +456,12 @@ function JoinSide({ top, given, close }: { top: ReactNode; given: string; close:
             setAi([]);
           }}
         />
-        {unreadable ? <Problem>This is not an invitation link.</Problem> : null}
+        <Problem>{unreadable}</Problem>
         {offer ? (
           <>
             <div className="flex items-center gap-3">
               <Initial name={offer.person} className="size-10 shrink-0 rounded-[28%]" />
-              <p className="min-w-0 text-sm">
+              <p className="min-w-0 wrap-anywhere text-sm">
                 <b className="font-medium">{offer.person}</b> invites you to{" "}
                 <b className="font-medium">{offer.device}</b>.
               </p>

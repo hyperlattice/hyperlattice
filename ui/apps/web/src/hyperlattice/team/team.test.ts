@@ -45,6 +45,7 @@ const project = (environmentId: string, projectId: string, repository: string | 
 const projects = [
   project("here", "app", "github.com/acme/app"),
   project("sam", "app", "github.com/acme/app"),
+  project("sam", "site", "github.com/acme/site"),
   project("ana", "app", "github.com/acme/app"),
   project("ana", "local", null),
 ];
@@ -189,6 +190,33 @@ describe("overlap", () => {
       people: ["Sam"],
     });
     expect(found.get("sam/Sams")?.people).toEqual(["You"]);
+  });
+
+  it("names each person once with you first, and keeps the newest change first", () => {
+    const { working } = world([
+      thread("ana", "Anas"),
+      thread("sam", "One"),
+      thread("sam", "Two"),
+      thread("sam", "Elsewhere", { projectId: "site" }),
+      thread("here", "Mine"),
+    ]);
+    const found = overlapsIn(
+      working,
+      new Map([
+        ["ana/Anas", files("c.ts", "b.ts", "a.ts", "own.ts")],
+        ["sam/One", files("a.ts", "b.ts")],
+        ["sam/Two", files("b.ts")],
+        ["sam/Elsewhere", files("c.ts")],
+        ["here/Mine", files("c.ts")],
+      ]),
+    );
+    expect(found.get("ana/Anas")).toEqual({
+      files: ["c.ts", "b.ts", "a.ts"],
+      people: ["You", "Sam"],
+    });
+    expect(found.get("sam/Two")).toEqual({ files: ["b.ts"], people: ["Ana"] });
+    expect(found.get("here/Mine")).toEqual({ files: ["c.ts"], people: ["Ana"] });
+    expect(found.has("sam/Elsewhere")).toBe(false);
   });
 
   it("is not between threads of one person, nor with finished ones", () => {

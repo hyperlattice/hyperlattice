@@ -12,7 +12,9 @@ export type Facts = {
   /** Files that its finished turns changed, newest first. */
   finished: readonly string[] | null;
   said: {
+    /** `null` also in a long thread, where only its end is read. */
     first: string | null;
+    /** `null` if that was also the first. */
     last: string | null;
     /** Steps of the agent's list that it has not marked as done. */
     open: readonly string[];
@@ -24,16 +26,21 @@ export type Facts = {
 const plain = (text: string, most: number) =>
   oneLine(visibleText(text), most).replace(/[\\`*[\]<]/g, "\\$&");
 
+/** A prompt or an answer can be huge, and a brief only shows how it starts. */
+const START = 10_000;
+
 /** Quoted, so that nothing in it looks like a heading of the brief. */
 const block = (text: string, most: number) =>
-  quote(clip(visibleText(text).replace(/\n{3,}/g, "\n\n"), most));
+  quote(clip(visibleText(text.slice(0, START)).replace(/\n{3,}/g, "\n\n"), most));
 
-function list(items: readonly string[], most: number) {
+function list(items: readonly string[], most: number, format: (item: string) => string) {
   const more = items.length - most;
-  return [...items.slice(0, most), ...(more > 0 ? [`and ${more} more`] : [])]
+  return [...items.slice(0, most).map(format), ...(more > 0 ? [`and ${more} more`] : [])]
     .map((item) => `- ${item}`)
     .join("\n");
 }
+
+const file = (path: string) => `\`${oneLine(path.replaceAll("`", "'"), 120)}\``;
 
 function files(
   paths: readonly string[] | null,
@@ -42,8 +49,7 @@ function files(
 ) {
   if (paths === null) return say.unknown;
   if (paths.length === 0) return say.none;
-  const names = [...new Set(paths)].map((path) => `\`${oneLine(path.replaceAll("`", "'"), 120)}\``);
-  return `${say.some}\n\n${list(names, most)}`;
+  return `${say.some}\n\n${list([...new Set(paths)], most, file)}`;
 }
 
 function write(facts: Facts, size: number) {
@@ -57,7 +63,7 @@ function write(facts: Facts, size: number) {
     facts.branch && `Branch: ${plain(facts.branch, 100)}`,
     `State: ${facts.state}`,
   ];
-  const steps = said?.open.map((step) => plain(step, 120)) ?? [];
+  const steps = said?.open ?? [];
   return [
     about.filter(Boolean).join("\n"),
     said === null && "The messages of this thread could not be read.",
@@ -75,7 +81,7 @@ function write(facts: Facts, size: number) {
       unknown: "Its checkpoints could not be read, so earlier changes are not known.",
     }),
     (said?.agent || steps.length > 0) && "## What the agent said, not checked",
-    steps.length > 0 && `Open in its plan:\n\n${list(steps, part(8))}`,
+    steps.length > 0 && `Open in its plan:\n\n${list(steps, part(8), (step) => plain(step, 120))}`,
     said?.agent && block(said.agent, part(700)),
   ]
     .filter(Boolean)

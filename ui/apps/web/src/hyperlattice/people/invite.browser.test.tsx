@@ -40,6 +40,38 @@ it("previews the invitation and lets you withdraw it without leaving the dialog"
   expect(calls).toContainEqual({ method: "withdraw_invite", params: { id: "invite" } });
 });
 
+it("says when the link was used, and no longer offers to withdraw it", async () => {
+  await using _ = await render(
+    <PeopleDialog opened={{ kind: "add" }} people={[]} close={vi.fn()} />,
+  );
+  await userEvent.click(page.getByRole("button", { name: "Create link" }));
+  await expect.element(page.getByRole("button", { name: "Copy the link" })).toHaveFocus();
+  await expect.element(page.getByRole("button", { name: "Withdraw link" })).toBeVisible();
+  world.links = { ...world.links, invites: [] };
+  document.dispatchEvent(new Event("visibilitychange"));
+  await expect.element(page.getByText(/This link was used or has expired/)).toBeVisible();
+  expect(page.getByRole("button", { name: "Withdraw link" }).elements()).toHaveLength(0);
+  await userEvent.click(page.getByRole("button", { name: "Create another link" }));
+  await expect.element(page.getByRole("button", { name: "Create link" })).toBeVisible();
+});
+
+it("saves your name with Enter without accepting the invitation", async () => {
+  await using _ = await render(
+    <PeopleDialog
+      opened={{ kind: "join", link: "hyperlattice://join/own" }}
+      people={[]}
+      close={vi.fn()}
+    />,
+  );
+  await expect.element(page.getByRole("button", { name: /This is my link/ })).toBeEnabled();
+  await userEvent.fill(page.getByRole("textbox", { name: "Your name" }), "Royal");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual({ method: "introduce", params: { name: "Royal" } }),
+  );
+  expect(calls.some(({ method }) => method === "accept_invite")).toBe(false);
+});
+
 it("clears reciprocal access when the recipient replaces an invitation", async () => {
   await using _ = await render(
     <PeopleDialog opened={{ kind: "join", link: "hyperlattice://join/a" }} people={[]} close={vi.fn()} />,

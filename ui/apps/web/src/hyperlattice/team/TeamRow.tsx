@@ -1,12 +1,12 @@
 import { useNavigate } from "@tanstack/react-router";
+import { TriangleAlertIcon } from "lucide-react";
 import { Fragment } from "react";
 
 import { RelativeTimeLabel } from "../../components/sidebar/SidebarThreadRow";
 import { cn } from "../../lib/utils";
 import { buildThreadRouteParams } from "../../threadRoutes";
-import { SameFiles } from "../activity/OthersActivity";
-import { Initial } from "../Initial";
-import { shortName } from "../people/sharing";
+import { Avatar } from "../people/Avatar";
+import { sayList, shortName } from "../people/sharing";
 import type { Overlap, TeamThread } from "./team";
 
 export function TeamRow({ row, overlap }: { row: TeamThread; overlap: Overlap | undefined }) {
@@ -34,17 +34,13 @@ export function TeamRow({ row, overlap }: { row: TeamThread; overlap: Overlap | 
         }
         className="flex w-full cursor-pointer items-center gap-3 rounded-lg px-2 py-2 text-start outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
       >
-        <Initial name={owner.name} className="size-8 shrink-0 rounded-[28%]" />
+        <Avatar person={owner.key} name={owner.name} className="size-8 shrink-0 rounded-[28%]" />
         {/* Its parts go below each other where there is little room. */}
         <span className="flex min-w-0 flex-1 flex-col gap-x-3 @lg:flex-row @lg:items-center">
           <span className="min-w-0 @lg:flex-1">
             <span className="flex min-w-0 flex-col items-start gap-x-2 text-sm @lg:flex-row @lg:items-center">
               <bdi className="min-w-0 max-w-full truncate font-medium">{row.title}</bdi>
-              {overlap ? (
-                <span className="flex max-w-full shrink-0 text-xs @lg:max-w-[45%] [&>span]:max-w-full">
-                  <SameFiles files={overlap.files} />
-                </span>
-              ) : null}
+              {overlap ? <Warning overlap={overlap} /> : null}
             </span>
             <span className="block truncate text-muted-foreground text-xs">
               {owner.you ? "You" : <bdi>{owner.name}</bdi>}
@@ -86,5 +82,21 @@ export function TeamRow({ row, overlap }: { row: TeamThread; overlap: Overlap | 
         </span>
       </button>
     </li>
+  );
+}
+
+/** Here it also says who, as "both" could be any two of the people on the page. */
+function Warning({ overlap: { files, people } }: { overlap: Overlap }) {
+  const [first = ""] = files;
+  const more = files.length - 1;
+  return (
+    <span className="flex max-w-full shrink-0 items-center gap-1 rounded-md bg-warning-surface px-1.5 text-warning-foreground text-xs @lg:max-w-1/2">
+      <TriangleAlertIcon aria-hidden className="size-3.5 shrink-0" />
+      <span className="truncate">
+        <bdi>{sayList(people.map(shortName))}</bdi> also changed{" "}
+        <bdi>{first.slice(first.lastIndexOf("/") + 1)}</bdi>
+        {more > 0 ? ` +${more}` : null}
+      </span>
+    </span>
   );
 }

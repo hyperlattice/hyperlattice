@@ -6,7 +6,7 @@
 
 use crate::client::reach;
 use crate::log::note;
-use crate::programs::{self, Found, PROGRAMS};
+use crate::programs::{self, Found, PROGRAMS, Search};
 use crate::protocol::{App, Apps as View};
 use crate::server::{Home, create_private_folder, write_private};
 use crate::workspace::answers;
@@ -76,7 +76,7 @@ pub(crate) struct Apps {
     served: PathBuf,
     changing: std::sync::Mutex<()>,
     orca: Mutex<Option<Child>>,
-    find: fn(&str) -> Option<Found>,
+    find: fn(&Search, &str) -> Option<Found>,
     running: fn() -> Vec<PathBuf>,
 }
 
@@ -168,7 +168,7 @@ impl Apps {
             served: home.folder().join("orca.json"),
             changing: std::sync::Mutex::default(),
             orca: Mutex::default(),
-            find: programs::find,
+            find: Search::find,
             running: programs::running,
         }
     }
@@ -176,22 +176,24 @@ impl Apps {
     pub fn view(&self) -> View {
         let saved: Vec<Saved> = read(&self.list);
         let running = (self.running)();
+        let scan = Search::default();
+        let show = |app: &Saved| self.shown(app, &running, &scan);
         let mut more: Vec<App> = SERVED
             .iter()
             .copied()
             .chain(PROGRAMS.iter().map(|program| (program.id, program.name)))
             .filter(|(id, _)| saved.iter().all(|app| app.id != *id))
-            .map(|(id, name)| self.shown(&offered(id, name), &running))
+            .map(|(id, name)| show(&offered(id, name)))
             .filter(|app| app.installed && app.site.is_none())
             .collect();
         more.sort_by_key(|app| !app.running);
         View {
             more,
-            mine: saved.iter().map(|app| self.shown(app, &running)).collect(),
+            mine: saved.iter().map(show).collect(),
         }
     }
 
-    fn shown(&self, app: &Saved, running: &[PathBuf]) -> App {
+    fn shown(&self, app: &Saved, running: &[PathBuf], scan: &Search) -> App {
         let view = App {
             id: app.id.clone(),
             name: app.name.clone(),
@@ -224,7 +226,7 @@ impl Apps {
                 ..view
             };
         }
-        if let Some(found) = (self.find)(&app.id) {
+        if let Some(found) = (self.find)(scan, &app.id) {
             return App {
                 running: running.iter().any(|file| found.owns(file)),
                 name: found.name.into(),
@@ -261,9 +263,10 @@ impl Apps {
 
     /// Keeps an app, given its ID or a web address. Returns its ID.
     pub fn add(&self, app: &str) -> Result<String, String> {
+        let scan = Search::default();
         let new = if let Some(name) = known(app) {
             let served = SERVED.iter().any(|(id, _)| *id == app);
-            if !served && (self.find)(app).is_none() {
+            if !served && (self.find)(&scan, app).is_none() {
                 return Err(format!("{name} isn't installed."));
             }
             offered(app, name)
@@ -282,7 +285,7 @@ impl Apps {
                 old.id == new.id
                     || (new.url.is_some()
                         && page(old) == new.url.as_deref()
-                        && (self.find)(&old.id).is_none())
+                        && (self.find)(&scan, &old.id).is_none())
             };
             if let Some(old) = saved.iter().find(same) {
                 return Ok(old.id.clone());
@@ -310,7 +313,7 @@ impl Apps {
             "t3code" => return open_t3().await,
             _ => {}
         }
-        if let Some(found) = (self.find)(id) {
+        if let Some(found) = (self.find)(&Search::default(), id) {
             return Err(format!("{} opens in a window of its own.", found.name));
         }
         let saved: Vec<Saved> = read(&self.list);
@@ -611,7 +614,7 @@ mod tests {
         };
         let apps = Apps {
             // Not what happens to be on the computer that runs this.
-            find: |id| match id {
+            find: |_, id| match id {
                 "claude" => Some(Found::fake(id, "/apps/Claude/claude.exe")),
                 "zed" => Some(Found::fake(id, "/apps/Zed/Zed.exe")),
                 _ => None,

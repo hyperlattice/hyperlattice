@@ -99,7 +99,6 @@ const get = async (address: string) => readLocalApi()?.shell.openExternal(addres
 export function Choose({ apps, start }: { apps: Apps; start?: string }) {
   const { history } = useRouter();
   const { busy, problem, run } = useAction();
-  const [address, setAddress] = useState("");
   const { programs, sites } = shelves(apps);
   const add = (which: string) =>
     void run(async () => history.push(appPath(await theApp.add(which))));
@@ -148,29 +147,39 @@ export function Choose({ apps, start }: { apps: Apps; start?: string }) {
       </Hint>
       <Rows title="On this computer">{programs.map(row)}</Rows>
       <Rows title="Web addresses">{sites.map(row)}</Rows>
-      <form
-        className="flex items-center gap-2 pt-6"
-        onSubmit={(event) => {
-          event.preventDefault();
-          add(address);
-        }}
-      >
-        <Input
-          aria-label="Web address"
-          placeholder="Or a web address, such as localhost:3000"
-          autoComplete="off"
-          spellCheck={false}
-          value={address}
-          onChange={(event) => setAddress(event.currentTarget.value)}
-        />
-        <Button type="submit" variant="outline" disabled={busy || address.trim() === ""}>
-          Add
-        </Button>
-      </form>
+      <AddAddress busy={busy} add={add} />
       <div className="pt-2 empty:hidden">
         <Problem>{problem}</Problem>
       </div>
     </>
+  );
+}
+
+// Keep typing local so it doesn't redraw every app and icon.
+function AddAddress({ busy, add }: { busy: boolean; add: (address: string) => void }) {
+  const [address, setAddress] = useState("");
+  return (
+    <form
+      className="flex items-center gap-2 pt-6"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!busy && address.trim()) add(address.trim());
+      }}
+    >
+      <Input
+        aria-label="Web address"
+        placeholder="Or a web address, such as localhost:3000"
+        autoComplete="off"
+        autoCapitalize="none"
+        inputMode="url"
+        spellCheck={false}
+        value={address}
+        onChange={(event) => setAddress(event.currentTarget.value)}
+      />
+      <Button type="submit" variant="outline" disabled={busy || address.trim() === ""}>
+        Add
+      </Button>
+    </form>
   );
 }
 

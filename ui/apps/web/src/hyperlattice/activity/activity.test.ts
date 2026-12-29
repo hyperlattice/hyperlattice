@@ -164,6 +164,25 @@ describe("changed files", () => {
   };
   const [key = ""] = working.map((it) => it.key);
 
+  it("checks the thread's worktree immediately when its checkout changes", async () => {
+    const { read, refresh } = reader();
+    await refresh(working, NOW);
+    const moved = world([thread("sam", "Fix login", { worktreePath: "/sam/fix" })]);
+    await refresh(moved, NOW + 1);
+    expect(read.uncommitted).toHaveBeenLastCalledWith("sam", "/sam/fix");
+  });
+
+  it("bounds concurrent projections and drops queued work after comparisons stop", async () => {
+    const { read, refresh } = reader();
+    const many = world(Array.from({ length: 20 }, (_, index) => thread("sam", `${index}`)));
+    const pending = refresh(many, NOW);
+    expect(read.finished).toHaveBeenCalledTimes(3);
+    await refresh([], NOW + 1, false);
+    await pending;
+    expect(read.finished).toHaveBeenCalledTimes(3);
+    expect((await refresh(many, NOW + 2, false)).size).toBe(0);
+  });
+
   it("ask again for the uncommitted ones only while a turn runs", async () => {
     const { read, refresh } = reader();
     expect((await refresh(working, NOW)).get(key)).toEqual({

@@ -7,7 +7,12 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import { calls, install, primary, reset, world } from "../people/testWorld";
 
-const mocks = vi.hoisted(() => ({ navigate: vi.fn(), read: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  navigate: vi.fn(),
+  read: vi.fn(),
+  status: vi.fn(),
+  loaded: true,
+}));
 vi.mock("@tanstack/react-router", async (original) => ({
   ...(await original<object>()),
   useNavigate: () => mocks.navigate,
@@ -22,6 +27,7 @@ vi.mock("../../state/entities", async (original) => ({
   ...(await original<object>()),
   useProjects: () => world.projects,
   useQuietThreadShells: () => world.threads,
+  useAllEnvironmentShellsBootstrapped: () => mocks.loaded,
 }));
 vi.mock("../activity/changes", async (original) => {
   const actual = await original<typeof import("../activity/changes")>();
@@ -33,7 +39,10 @@ vi.mock("../activity/changes", async (original) => {
           mocks.read(thread);
           return ["auth/session.ts", "web/login.tsx", "web/logout.tsx", "mine.ts"];
         },
-        uncommitted: async () => [],
+        uncommitted: async (_: string, folder: string) => {
+          mocks.status(folder);
+          return [];
+        },
       }),
   };
 });
@@ -98,6 +107,7 @@ const rows = (name: RegExp) =>
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.loaded = true;
   publishOthers({ threads: [], changes: new Map() });
   reset((next) => {
     next.threads = everything();
@@ -115,7 +125,7 @@ it("shows what needs you, who works on what, and what finished", async () => {
   expect(rows(/^Working/)).toEqual([
     expect.stringMatching(/^RFix the loginYou.*Working· [45]m$/),
     expect.stringMatching(/^SRework sessionsSam Okafor.*Working· [45]m$/),
-    expect.stringMatching(/^SPick a colorSam Okafor.*waiting for Sam· (now|1m)$/),
+    expect.stringMatching(/^SPick a colorSam Okafor.*Waiting for Sam· (now|1m)$/),
   ]);
   expect(rows(/^Finished lately/)).toEqual([expect.stringMatching(/^SWrite docs.*Finished· 1h$/)]);
   await expect.element(page.getByRole("button", { name: "Team 1 needs you" })).toBeVisible();
@@ -130,7 +140,7 @@ it("shows what needs you, who works on what, and what finished", async () => {
   });
 });
 
-it("marks the threads of two people that changed the same files", async () => {
+const samChangesTheSame = () =>
   publishOthers({
     threads: [
       { key: "sam-mac/theirs", state: "working", repository: "github.com/roy/hyperlattice" },
@@ -142,17 +152,35 @@ it("marks the threads of two people that changed the same files", async () => {
       ],
     ]),
   } as never);
+const marked = page.getByRole("button", { name: /(Sam|You) also changed session.ts \+2/ });
+
+it("marks the threads of two people that changed the same files", async () => {
+  samChangesTheSame();
   await using _ = await render(<App />);
-  const marked = page.getByRole("button", { name: /Both changed session.ts \+2/ });
   await vi.waitFor(() => expect(marked.elements()).toHaveLength(2));
   const titled = (text: string) => expect.stringContaining(`Also changed by ${text}:`);
   await expect.element(marked.nth(0)).toHaveAttribute("title", titled("Sam Okafor"));
+  await expect.element(marked.nth(0)).toHaveTextContent("Sam also changed");
   await expect.element(marked.nth(1)).toHaveAttribute("title", titled("You"));
+  await expect.element(marked.nth(1)).toHaveTextContent("You also changed");
+  await expect.element(page.getByText(/Agree on who goes first/)).toBeVisible();
   await userEvent.click(page.getByRole("button", { name: "Sam Okafor", exact: true }));
   await vi.waitFor(() => expect(marked.elements()).toHaveLength(1));
   await expect.element(marked.nth(0)).toHaveAttribute("title", titled("You"));
   // Only for your own thread that works, and not for the one that waits.
   expect(mocks.read.mock.calls).toEqual([["mine"]]);
+});
+
+it("does not read your files again while you type in the filter", async () => {
+  samChangesTheSame();
+  await using _ = await render(<App />);
+  await vi.waitFor(() => expect(marked.elements()).toHaveLength(2));
+  const filter = page.getByRole("searchbox", { name: "Filter threads" });
+  await userEvent.fill(filter, "nothing like this");
+  await expect.element(page.getByText("0 threads found")).toBeInTheDocument();
+  await userEvent.fill(filter, "");
+  await vi.waitFor(() => expect(marked.elements()).toHaveLength(2));
+  expect(mocks.status).toHaveBeenCalledTimes(1);
 });
 
 it("filters by person and text, and says that someone is offline", async () => {
@@ -185,6 +213,17 @@ it("shows a few at a time", async () => {
   expect(rows(/^Working/)).toHaveLength(8);
   await userEvent.click(page.getByRole("button", { name: "Show 3 more in Working" }));
   await vi.waitFor(() => expect(rows(/^Working/)).toHaveLength(11));
+  // The button is gone, so the first thread that it showed has the focus.
+  const ninth = group(/^Working/).getByRole("listitem").elements()[8];
+  expect(ninth?.contains(document.activeElement)).toBe(true);
+});
+
+it("does not say that nothing happens while threads still load", async () => {
+  mocks.loaded = false;
+  world.threads = [];
+  await using _ = await render(<App />);
+  await expect.element(page.getByText("Looking for threads…")).toBeVisible();
+  await expect.element(page.getByText("Nothing needs you.")).not.toBeInTheDocument();
 });
 
 it("explains itself while you are alone, and helps to link someone", async () => {

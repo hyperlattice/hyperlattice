@@ -4,7 +4,7 @@
 //! one yet asks for it, once. Versions from before pictures ignore that part of the card, and are
 //! never asked. Everything that comes from elsewhere is checked like the user's own choice.
 
-use super::{Answer, Ask, Link, Links, Saved, greet_again, lock, request};
+use super::{Answer, Ask, Link, Links, Saved, greet, lock, request};
 use crate::log::note;
 use crate::protocol::Access;
 use crate::server::{Home, Shared, create_private_folder, write_private};
@@ -14,7 +14,7 @@ use chrono::Utc;
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -55,8 +55,8 @@ enum Whose {
 
 struct Kept {
     mark: Mark,
-    /// In Base64.
-    picture: Option<String>,
+    /// Keep the validated bytes. Base64 takes a third more space and is only needed for transfer.
+    picture: Option<(Vec<u8>, &'static str)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,6 +71,11 @@ pub(super) struct Pictures {
     kept: Mutex<HashMap<Whose, Kept>>,
     /// What devices have told of and not sent yet.
     wanted: Mutex<HashMap<EndpointId, (Uuid, Mark)>>,
+    /// Devices that a task is asking now. Each has one, however often it tells of another picture.
+    asking: Mutex<HashSet<EndpointId>>,
+    /// The hash of the last picture from a device that can't be used. Otherwise every greeting
+    /// would fetch it again. Not saved, because a later version may be able to use it.
+    refused: Mutex<HashMap<EndpointId, Option<String>>>,
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -160,10 +165,8 @@ fn read(file: &Path) -> Option<(Whose, Kept)> {
         id => Whose::Other(id.parse().ok()?),
     };
     let Stored { at, picture } = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
-    let hash = match &picture {
-        Some(picture) => Some(hash(&check(picture).ok()?.0)),
-        None => None,
-    };
+    let picture = picture.as_deref().map(check).transpose().ok()?;
+    let hash = picture.as_ref().map(|(bytes, _)| hash(bytes));
     let mark = Mark { at, hash };
     Some((whose, Kept { mark, picture }))
 }
@@ -182,7 +185,25 @@ impl Pictures {
             folder,
             kept: Mutex::new(kept),
             wanted: Mutex::default(),
+            asking: Mutex::default(),
+            refused: Mutex::default(),
         }
+    }
+
+    /// Whether a task has to start that asks this device.
+    fn begin_asking(&self, peer: EndpointId) -> bool {
+        let told = lock(&self.wanted).contains_key(&peer);
+        told && lock(&self.asking).insert(peer)
+    }
+
+    /// What to ask a device for next. Once that is nothing, another task may start.
+    fn next(&self, peer: EndpointId) -> Option<(Uuid, Mark)> {
+        let mut asking = lock(&self.asking);
+        let next = lock(&self.wanted).remove(&peer);
+        if next.is_none() {
+            asking.remove(&peer);
+        }
+        next
     }
 
     pub fn yours(&self) -> Option<Mark> {
@@ -193,24 +214,28 @@ impl Pictures {
     /// This user's picture, and everyone else's by their ID.
     pub fn view(&self) -> (Option<String>, BTreeMap<Uuid, String>) {
         let kept = lock(&self.kept);
-        let hash = |whose: &Whose| kept.get(whose)?.mark.hash.clone();
-        let others = kept.keys().filter_map(|whose| match whose {
+        let yours = kept.get(&Whose::You).and_then(|you| you.mark.hash.clone());
+        let others = kept.iter().filter_map(|(whose, kept)| match whose {
             Whose::You => None,
-            Whose::Other(id) => Some((*id, hash(whose)?)),
+            Whose::Other(id) => Some((*id, kept.mark.hash.clone()?)),
         });
-        (hash(&Whose::You), others.collect())
+        (yours, others.collect())
     }
 
     /// A picture as an address that shows it.
     fn show(&self, hash: &str) -> Option<String> {
         let kept = lock(&self.kept);
-        let picture = kept
+        let (bytes, kind) = kept
             .values()
             .find(|kept| kept.mark.hash.as_deref() == Some(hash))?
             .picture
             .as_ref()?;
-        let (_, kind) = check(picture).ok()?;
-        Some(format!("data:{kind};base64,{picture}"))
+        let mut url = String::with_capacity(13 + kind.len() + bytes.len().div_ceil(3) * 4);
+        url.push_str("data:");
+        url.push_str(kind);
+        url.push_str(";base64,");
+        BASE64_STANDARD.encode_string(bytes, &mut url);
+        Some(url)
     }
 
     fn file(&self, whose: Whose) -> PathBuf {
@@ -224,7 +249,10 @@ impl Pictures {
         let file = self.file(whose);
         let text = serde_json::to_vec(&Stored {
             at: kept.mark.at,
-            picture: kept.picture.clone(),
+            picture: kept
+                .picture
+                .as_ref()
+                .map(|(bytes, _)| BASE64_STANDARD.encode(bytes)),
         })
         .unwrap_or_default();
         create_private_folder(&self.folder)
@@ -236,10 +264,8 @@ impl Pictures {
 
     /// Chooses this user's picture, or removes it. Replies with whether it is another one now.
     pub fn choose(&self, picture: Option<String>) -> Result<bool, String> {
-        let hash = match &picture {
-            Some(picture) => Some(hash(&check(picture)?.0)),
-            None => None,
-        };
+        let picture = picture.as_deref().map(check).transpose()?;
+        let hash = picture.as_ref().map(|(bytes, _)| hash(bytes));
         let mut all = lock(&self.kept);
         let before = all.get(&Whose::You).map(|kept| &kept.mark);
         if before.and_then(|mark| mark.hash.as_ref()) == hash.as_ref() {
@@ -283,6 +309,7 @@ impl Links {
                 .iter()
                 .any(|link| link.id == *id && link.person.id == *person)
         });
+        lock(&pictures.refused).retain(|id, _| saved.links.iter().any(|link| link.id == *id));
     }
 
     /// Takes in what a device's card says. Replies with whether this user's picture changed.
@@ -302,7 +329,17 @@ impl Links {
             (None, _) => None,
             (hash, Some(held)) if held.mark.hash == *hash => held.picture.clone(),
             _ => {
-                lock(&pictures.wanted).insert(peer, (person, mark));
+                if lock(&pictures.refused).get(&peer) == Some(&mark.hash) {
+                    return Ok(false);
+                }
+                let mut wanted = lock(&pictures.wanted);
+                // One card can overtake another.
+                let newer = wanted
+                    .get(&peer)
+                    .is_none_or(|(of, told)| *of != person || *told < mark);
+                if newer {
+                    wanted.insert(peer, (person, mark));
+                }
                 return Ok(false);
             }
         };
@@ -319,14 +356,24 @@ impl Links {
         mark: Mark,
         picture: String,
     ) -> Result<bool, String> {
-        let (bytes, _) = check(&picture)?;
-        if mark.hash != Some(hash(&bytes)) {
-            return Err("This is another picture than the one asked for.".into());
-        }
+        let usable = check(&picture).and_then(|(bytes, kind)| {
+            if mark.hash == Some(hash(&bytes)) {
+                Ok((bytes, kind))
+            } else {
+                Err("This is another picture than the one asked for.".into())
+            }
+        });
         let pictures = &self.pictures;
         let mut all = lock(&pictures.kept);
         let Some(whose) = self.whose(peer, person) else {
             return Ok(false);
+        };
+        let picture = match usable {
+            Ok(picture) => picture,
+            Err(error) => {
+                lock(&pictures.refused).insert(peer, mark.hash);
+                return Err(error);
+            }
         };
         if all.get(&whose).is_some_and(|held| held.mark >= mark) {
             return Ok(false);
@@ -354,7 +401,8 @@ impl Links {
         lock(&self.pictures.kept)
             .get(&Whose::You)
             .filter(|kept| kept.mark.hash.as_deref() == Some(hash))
-            .and_then(|kept| kept.picture.clone())
+            .and_then(|kept| kept.picture.as_ref())
+            .map(|(bytes, _)| BASE64_STANDARD.encode(bytes))
             // It has changed since, which the next card says.
             .map_or(Answer::Done, |picture| Answer::Picture { picture })
     }
@@ -364,8 +412,7 @@ impl Links {
 fn announce(shared: &Arc<Shared>) {
     for link in shared.links.links() {
         if shared.links.live(link.id).is_some() {
-            let shared = shared.clone();
-            tokio::spawn(async move { greet_again(&shared, link.id).await });
+            greet(shared, link.id, false);
         }
     }
 }
@@ -389,26 +436,32 @@ pub(super) fn hear(shared: &Arc<Shared>, peer: EndpointId, person: Uuid, mark: O
 
 /// Gets the picture that a device told of. What can't be sent now is left for the next try.
 pub(super) fn fetch(shared: &Arc<Shared>, peer: EndpointId) {
-    let Some((person, mark)) = lock(&shared.links.pictures.wanted).remove(&peer) else {
+    if !shared.links.pictures.begin_asking(peer) {
         return;
-    };
+    }
     let shared = shared.clone();
     tokio::spawn(async move {
-        let hash = mark.hash.clone().unwrap_or_default();
-        match request(&shared, peer, &Ask::Picture { hash }).await {
-            Ok(Answer::Picture { picture }) => {
-                match shared.links.take_picture(peer, person, mark, picture) {
-                    Ok(true) => announce(&shared),
-                    Ok(false) => {}
-                    Err(error) => note(format!("a picture was ignored: {error}")),
+        let pictures = &shared.links.pictures;
+        while let Some((person, mark)) = pictures.next(peer) {
+            let hash = mark.hash.clone().unwrap_or_default();
+            match request(&shared, peer, &Ask::Picture { hash }).await {
+                Ok(Answer::Picture { picture }) => {
+                    match shared.links.take_picture(peer, person, mark, picture) {
+                        Ok(true) => announce(&shared),
+                        Ok(false) => {}
+                        Err(error) => note(format!("a picture was ignored: {error}")),
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    if shared.links.whose(peer, person).is_some() {
+                        let mut wanted = lock(&pictures.wanted);
+                        wanted.entry(peer).or_insert((person, mark));
+                    }
+                    lock(&pictures.asking).remove(&peer);
+                    return;
                 }
             }
-            Err(_) if shared.links.whose(peer, person).is_some() => {
-                lock(&shared.links.pictures.wanted)
-                    .entry(peer)
-                    .or_insert((person, mark));
-            }
-            Ok(_) | Err(_) => {}
         }
     });
 }
@@ -690,6 +743,80 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_that_cannot_be_used_is_asked_for_once() {
+        let here = device();
+        let peer = here.link(Access::Guest, &[]);
+        let person = here.links.link(peer).unwrap().person.id;
+        let told = |at, bytes: &[u8]| {
+            let mark = Mark {
+                at,
+                hash: Some(hash(bytes)),
+            };
+            here.links.hear_of_picture(peer, person, mark).unwrap();
+            lock(&here.links.pictures.wanted).remove(&peer)
+        };
+        let svg = b"<svg/>".as_slice();
+        let (_, mark) = told(1, svg).unwrap();
+        let taken = here.links.take_picture(peer, person, mark, text(svg));
+        assert!(taken.is_err());
+        // Every greeting tells of it again, and they can choose it again.
+        assert!(told(1, svg).is_none());
+        assert!(told(2, svg).is_none());
+        let (_, mark) = told(3, &webp(128, 1, 200)).unwrap();
+        let taken = here.links.take_picture(peer, person, mark, picture(1));
+        assert!(taken.is_ok());
+        assert!(here.picture_of(peer).is_some());
+
+        here.links.change(|saved| saved.links.clear()).unwrap();
+        here.links.drop_pictures();
+        assert!(lock(&here.links.pictures.refused).is_empty());
+    }
+
+    #[test]
+    fn a_device_is_asked_for_one_picture_at_a_time() {
+        let here = device();
+        let peer = here.link(Access::Guest, &[]);
+        let person = here.links.link(peer).unwrap().person.id;
+        let pictures = &here.links.pictures;
+        let tell = |at| {
+            let mark = Mark {
+                at,
+                hash: Some(hash(b"a picture")),
+            };
+            here.links.hear_of_picture(peer, person, mark).unwrap();
+        };
+        assert!(!pictures.begin_asking(peer));
+        tell(1);
+        assert!(pictures.begin_asking(peer));
+        assert_eq!(pictures.next(peer).unwrap().1.at, 1);
+        // Until that has come, only the latest of the others waits, in whatever order they came.
+        for at in [2, i64::MAX, 3] {
+            tell(at);
+            assert!(!pictures.begin_asking(peer));
+        }
+        assert_eq!(pictures.next(peer).unwrap().1.at, i64::MAX);
+        assert!(pictures.next(peer).is_none());
+        tell(4);
+        assert!(pictures.begin_asking(peer));
+    }
+
+    #[test]
+    fn one_greeting_tells_of_every_picture_chosen_meanwhile() {
+        let device = device();
+        let peer = device.link(Access::Guest, &[]);
+        assert!(device.links.begin_greeting(peer));
+        let told = device.links.pictures.yours();
+        for seed in [1, 2] {
+            device.links.pictures.choose(Some(picture(seed))).unwrap();
+            assert!(!device.links.begin_greeting(peer));
+        }
+        assert!(!device.links.end_greeting(peer, told.as_ref()));
+        let told = device.links.pictures.yours();
+        assert!(device.links.end_greeting(peer, told.as_ref()));
+        assert!(device.links.begin_greeting(peer));
+    }
+
+    #[test]
     fn ones_own_devices_agree_on_the_latest() {
         let (desktop, laptop) = (device(), device());
         let id = lock(&desktop.links.saved).person;
@@ -737,7 +864,7 @@ mod tests {
             };
             let kept = Kept {
                 mark,
-                picture: Some(text(&bytes)),
+                picture: Some((bytes, "image/webp")),
             };
             let mut all = lock(&device.links.pictures.kept);
             device

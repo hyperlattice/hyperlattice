@@ -21,7 +21,10 @@ const readStatus = createEnvironmentRpcCommand(connectionAtomRuntime, {
 });
 const quiet = { reportFailure: false, reportDefect: false };
 
-/** What the finished turns of a thread changed. Reads no messages. `null` if it can't be read. */
+/**
+ * What the finished turns of a thread changed: each file once, those of the newest turn first.
+ * Reads no messages. `null` if it can't be read.
+ */
 export async function finishedFiles(environmentId: EnvironmentId, threadId: ThreadId) {
   const result = await runAtomCommand(
     appAtomRegistry,
@@ -30,9 +33,13 @@ export async function finishedFiles(environmentId: EnvironmentId, threadId: Thre
     quiet,
   );
   if (result._tag !== "Success") return null;
-  return result.value.checkpoints
-    .toReversed()
-    .flatMap(({ files }) => files.map((file) => file.path));
+  // Turns change the same files over and over, so a long thread would list them many times.
+  const paths = new Set<string>();
+  const { checkpoints } = result.value;
+  for (let i = checkpoints.length - 1; i >= 0; i--) {
+    for (const file of checkpoints[i]!.files) paths.add(file.path);
+  }
+  return [...paths];
 }
 
 /** Uncommitted changes in a checkout: a turn has no checkpoint before it ends. */
@@ -51,10 +58,17 @@ export async function uncommittedFiles(environmentId: EnvironmentId, cwd: string
 const SETTLES = 90_000;
 /** Each read costs the other device a query or a `git status`. */
 const MAX_READS = 12;
+// Keep only a few full checkpoint responses in flight, even on the first refresh.
+const CONCURRENT_READS = 3;
+/** Any thread that starts or stops asks for all of them again, so they come in bursts. */
+const MIN_AGE = 15_000;
 
 type Known = {
   readAt: number;
   stamp: string;
+  /** Whether the checkpoints could be read. */
+  read: boolean;
+  /** Every path, kept only while a turn runs: only then are they added to a new `git status`. */
   finished: readonly string[] | null;
   changes: Changes | null;
 };
@@ -63,13 +77,32 @@ type Read = {
   uncommitted: typeof uncommittedFiles;
 };
 
+/** Unknown, not none, if neither could be read. */
+function changesOf(
+  uncommitted: readonly string[] | null,
+  finished: readonly string[] | null,
+): Changes | null {
+  if (uncommitted === null && finished === null) return null;
+  const all = new Set(uncommitted);
+  for (const file of finished ?? []) all.add(file);
+  const files: string[] = [];
+  for (const file of all) {
+    if (files.length === ACTIVITY_MAX_FILES) break;
+    files.push(file);
+  }
+  return { files, more: all.size - files.length };
+}
+
 /** Remembers what others changed, and asks again only for threads that may have changed more. */
 export function makeChangeReader(
   read: Read = { finished: finishedFiles, uncommitted: uncommittedFiles },
 ) {
   let known = new Map<string, Known>();
+  let generation = 0;
 
-  async function refresh(threads: readonly OthersThread[], now: number) {
+  /** Without `ask`, it only tells what is known, and other devices have nothing to do. */
+  async function refresh(threads: readonly OthersThread[], now: number, ask = true) {
+    const current = ++generation;
     const folders = new Map<string, Promise<readonly string[] | null>>();
     const folder = ({ environment, folder: cwd }: OthersThread) => {
       const key = `${environment}/${cwd}`;
@@ -78,46 +111,47 @@ export function makeChangeReader(
       return pending;
     };
     const next = new Map<string, Known>();
-    let reads = 0;
-    const waiting: Promise<void>[] = [];
+    const waiting: Array<() => Promise<void>> = [];
     const readAt = ({ key }: OthersThread) => known.get(key)?.readAt ?? 0;
-    for (const thread of threads.toSorted((a, b) => readAt(a) - readAt(b))) {
+    const ordered = ask ? threads.toSorted((a, b) => readAt(a) - readAt(b)) : threads;
+    for (const thread of ordered) {
       const before = known.get(thread.key);
       if (before) next.set(thread.key, before);
+      if (!ask || waiting.length === MAX_READS) continue;
       const done = thread.state === "done";
-      const stamp = done ? `${thread.run} ${thread.updatedAt}` : `${thread.run}`;
-      const same = before?.stamp === stamp && before.finished !== null;
-      if (same && done && now - thread.updatedAt >= SETTLES) continue;
-      if (++reads > MAX_READS) continue;
-      waiting.push(
-        (async () => {
-          const [finished, uncommitted] = await Promise.all([
-            same && !done ? before.finished : read.finished(thread.environment, thread.thread),
-            done ? [] : folder(thread),
-          ]);
-          const all =
-            finished === null && uncommitted === null
-              ? null
-              : [...new Set([...(uncommitted ?? []), ...(finished ?? [])])];
-          next.set(thread.key, {
-            readAt: now,
-            stamp,
-            // A shorter union proves checkpoints repeat paths. Checkout changes can disappear.
-            finished:
-              finished && all && all.length < finished.length ? [...new Set(finished)] : finished,
-            changes: all && {
-              files: all.slice(0, ACTIVITY_MAX_FILES),
-              more: Math.max(0, all.length - ACTIVITY_MAX_FILES),
-            },
-          });
-        })(),
-      );
+      const stamp = done
+        ? `done ${thread.run} ${thread.updatedAt}`
+        : `active ${thread.run} ${thread.folder}`;
+      const same = before?.stamp === stamp;
+      if (same && now - before.readAt < MIN_AGE) continue;
+      const kept = same && before.read;
+      if (kept && done && now - thread.updatedAt >= SETTLES) continue;
+      waiting.push(async () => {
+        const [finished, uncommitted] = await Promise.all([
+          kept && !done ? before.finished : read.finished(thread.environment, thread.thread),
+          done ? null : folder(thread),
+        ]);
+        next.set(thread.key, {
+          readAt: now,
+          stamp,
+          read: finished !== null,
+          finished: done ? null : finished,
+          changes: changesOf(uncommitted, finished),
+        });
+      });
     }
-    await Promise.all(waiting);
-    known = next;
-    return new Map(
-      [...known].flatMap(([key, { changes }]) => (changes ? [[key, changes] as const] : [])),
-    );
+    const jobs = waiting.values();
+    const worker = async () => {
+      for (const job of jobs) {
+        if (current !== generation) return;
+        await job();
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(waiting.length, CONCURRENT_READS) }, worker));
+    if (current === generation) known = next;
+    const result = new Map<string, Changes>();
+    for (const [key, { changes }] of known) if (changes) result.set(key, changes);
+    return result;
   }
   return refresh;
 }

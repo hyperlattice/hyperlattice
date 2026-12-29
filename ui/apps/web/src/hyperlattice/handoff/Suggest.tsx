@@ -20,7 +20,8 @@ import { Hint, Problem } from "../people/parts";
 import { shortName } from "../people/sharing";
 import { usePersonOf } from "../people-state";
 import { type MessageId, newMessageId, say, toPersonId } from "../talk/talks";
-import { MAX_SUGGESTION, suggestionText } from "./message";
+import { MAX_SUGGESTION, over, suggestionText } from "./message";
+import { delayOf, TooLong } from "./parts";
 
 /** Lets someone who may only watch a thread write to its owner about it. */
 export function Suggest({ thread: ref }: { thread: ScopedThreadRef }) {
@@ -35,8 +36,13 @@ export function Suggest({ thread: ref }: { thread: ScopedThreadRef }) {
   const { busy, problem, run } = useAction();
   if (!owner || owner.you || !thread) return null;
   const short = shortName(owner.name);
+  const delay = delayOf(links, owner);
+  const trimmed = text.trim();
+  const excess = over(trimmed, MAX_SUGGESTION);
+  const ready = !busy && trimmed !== "" && excess === 0;
 
   const send = async () => {
+    if (!ready) return;
     const message = suggestionText(ref, thread.title, text);
     const done = await run(async () => {
       if (message === null) throw new Error("This thread can't be named in a message.");
@@ -75,19 +81,18 @@ export function Suggest({ thread: ref }: { thread: ScopedThreadRef }) {
                 aria-label={`Suggestion for ${short}`}
                 placeholder="What should the agent be told?"
                 rows={4}
-                maxLength={MAX_SUGGESTION}
+                aria-invalid={excess > 0 || undefined}
                 disabled={busy}
                 value={text}
                 onChange={(event) => setText(event.currentTarget.value)}
               />
-              {links?.paused ? (
-                <Hint>Sharing is paused, so this waits until you resume it.</Hint>
-              ) : null}
+              <TooLong by={excess} />
+              {delay && <Hint>{delay}</Hint>}
               <Problem>{problem}</Problem>
             </DialogPanel>
             <DialogFooter>
               <DialogClose render={<Button variant="outline" />}>Cancel</DialogClose>
-              <Button type="submit" disabled={busy || text.trim() === ""}>
+              <Button type="submit" disabled={!ready}>
                 {busy ? "Sending…" : "Send"}
               </Button>
             </DialogFooter>

@@ -104,44 +104,48 @@ export function othersThreads(world: {
   primary: EnvironmentId | null;
   now: number;
 }): OthersThread[] {
+  const owners = ownersOf(world.people.filter(({ you }) => !you));
+  if (owners.size === 0) return [];
   const here = new Set<string>();
   const shared = new Map<string, { repository: string; folder: string }>();
   for (const project of world.projects) {
+    const yours = project.environmentId === world.primary;
+    if (!yours && !owners.has(project.environmentId)) continue;
     const repository = repositoryOf(project);
     if (repository === null) continue;
-    if (project.environmentId === world.primary) here.add(repository);
+    if (yours) here.add(repository);
     shared.set(`${project.environmentId}/${project.id}`, {
       repository,
       folder: project.workspaceRoot,
     });
   }
-  const owners = ownersOf(world.people.filter(({ you }) => !you));
-  const found = world.threads.flatMap((thread): OthersThread[] => {
+  const found: OthersThread[] = [];
+  // It runs each time any thread starts or stops, and most threads are your own or put away.
+  for (const thread of world.threads) {
     const owner = owners.get(thread.environmentId);
+    if (!owner || !isListed(thread)) continue;
     const project = shared.get(`${thread.environmentId}/${thread.projectId}`);
-    if (!owner || !project || !here.has(project.repository)) return [];
-    if (!isListed(thread)) return [];
+    if (!project || !here.has(project.repository)) continue;
     const activity = stateOf(thread, world.now);
-    if (activity === null) return [];
-    return [
-      {
-        key: `${thread.environmentId}/${thread.id}`,
-        environment: thread.environmentId,
-        thread: thread.id,
-        ...project,
-        person: owner.person.name,
-        personKey: owner.person.key,
-        device: owner.device,
-        title: thread.title,
-        agent: agentOf(thread, world.providers),
-        model: thread.modelSelection.model,
-        state: activity.state,
-        branch: thread.branch,
-        run: thread.latestRun?.runId ?? null,
-        updatedAt: activity.at,
-      },
-    ];
-  });
+    if (activity === null) continue;
+    found.push({
+      key: `${thread.environmentId}/${thread.id}`,
+      environment: thread.environmentId,
+      thread: thread.id,
+      repository: project.repository,
+      folder: thread.worktreePath ?? project.folder,
+      person: owner.person.name,
+      personKey: owner.person.key,
+      device: owner.device,
+      title: thread.title,
+      agent: agentOf(thread, world.providers),
+      model: thread.modelSelection.model,
+      state: activity.state,
+      branch: thread.branch,
+      run: thread.latestRun?.runId ?? null,
+      updatedAt: activity.at,
+    });
+  }
   return found
     .sort((a, b) => ORDER[a.state] - ORDER[b.state] || b.updatedAt - a.updatedAt)
     .slice(0, ACTIVITY_MAX_THREADS);

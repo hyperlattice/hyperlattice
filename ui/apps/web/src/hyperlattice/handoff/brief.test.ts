@@ -1,4 +1,5 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import * as DateTime from "effect/DateTime";
 import { expect, it } from "vite-plus/test";
 
 import { briefOf, type Facts } from "./brief";
@@ -104,40 +105,110 @@ it("shortens long parts, and keeps every section", () => {
   expect(brief).toMatch(/- and \d+ more/);
 });
 
+const message = (minute: number, role: string, text: string, createdBy = "user") => ({
+  id: text,
+  role,
+  text,
+  createdBy,
+  createdAt: DateTime.makeUnsafe(minute * 60_000),
+});
+const run = (ordinal: number, userMessageId: string) => ({
+  id: `run-${ordinal}`,
+  ordinal,
+  userMessageId,
+  status: "completed",
+});
+const plan = (runId: string, status: string, ...steps: [string, string][]) => ({
+  kind: "todo_list",
+  runId,
+  status,
+  steps: steps.map(([text, step]) => ({ text, status: step })),
+});
+const said = (records: { messages?: unknown[]; plans?: unknown[]; runs?: unknown[] }) =>
+  saidIn({ messages: [], plans: [], runs: [], ...records } as never);
+
 it("takes only what the person asked, and the open steps of the latest plan", () => {
-  const message = (role: string, text: string, createdBy = "user", rest = {}) => ({
-    role,
-    text,
-    createdBy,
-    ...rest,
-  });
-  const plan = (status: string, ...steps: [string, string][]) => ({
-    kind: "todo_list",
-    status,
-    steps: steps.map(([text, step]) => ({ text, status: step })),
-  });
   const messages = [
-    message("user", "First"),
-    message("assistant", "On it"),
-    message("user", "From another agent", "agent"),
-    message("user", "Last"),
-    message("user", " "),
-    message("assistant", "Done"),
-  ] as never[];
-  const old = plan("superseded", ["Old", "pending"]);
-  const now = plan("active", ["Build", "completed"], ["Test", "running"], ["Ship", "pending"]);
-  expect(saidIn(messages, [old, now] as never[])).toEqual({
+    message(1, "user", "First"),
+    message(2, "assistant", "On it"),
+    message(3, "user", "From another agent", "agent"),
+    message(4, "user", "Last"),
+    message(5, "user", " "),
+    message(6, "assistant", "Done"),
+  ];
+  const old = plan("run-1", "superseded", ["Old", "pending"]);
+  const now = plan(
+    "run-2",
+    "active",
+    ["Build", "completed"],
+    ["Test", "running"],
+    ["Ship", "pending"],
+  );
+  const runs = [run(1, "First"), run(2, "Last")];
+  expect(said({ messages, plans: [old, now], runs })).toEqual({
     first: "First",
     last: "Last",
     open: ["Test", "Ship"],
     agent: "Done",
   });
-  expect(saidIn([], [plan("completed", ["Old", "pending"])] as never[])).toEqual({
+  expect(said({ plans: [plan("run-1", "completed", ["Old", "pending"])] })).toEqual({
     first: null,
     last: null,
     open: [],
     agent: null,
   });
+});
+
+it("goes by time and by turn, as the server sorts neither", () => {
+  const messages = [
+    message(8, "user", "Last"),
+    message(9, "assistant", "Done"),
+    message(1, "user", "First"),
+    message(2, "assistant", "On it"),
+  ];
+  const plans = [
+    plan("run-2", "active", ["Ship", "pending"]),
+    plan("run-1", "active", ["Old", "pending"]),
+  ];
+  const runs = [run(2, "Last"), run(1, "First")];
+  expect(said({ messages, plans, runs })).toEqual({
+    first: "First",
+    last: "Last",
+    open: ["Ship"],
+    agent: "Done",
+  });
+});
+
+it("doesn't call a prompt the first when only the end of a thread is here", () => {
+  const messages = [message(20, "user", "Eleventh"), message(21, "user", "Twelfth")];
+  expect(said({ messages, runs: [run(11, "Eleventh"), run(12, "Twelfth")] })).toMatchObject({
+    first: null,
+    last: "Twelfth",
+  });
+  expect(said({ messages: [messages[0]], runs: [run(11, "Eleventh")] })).toMatchObject({
+    first: null,
+    last: "Eleventh",
+  });
+});
+
+it("keeps the last nonblank prompt and reply when timestamps tie", () => {
+  const messages = [
+    message(1, "user", "First"),
+    message(1, "user", "Last"),
+    message(1, "assistant", "Working"),
+    message(1, "assistant", "Done"),
+    message(2, "assistant", "  "),
+  ];
+  expect(said({ messages, runs: [run(1, "First")] })).toMatchObject({
+    first: "First",
+    last: "Last",
+    agent: "Done",
+  });
+});
+
+it("shows the only prompt once", () => {
+  const messages = [message(1, "user", "First")];
+  expect(said({ messages, runs: [run(1, "First")] })).toMatchObject({ first: "First", last: null });
 });
 
 it("says how the thread is now", () => {
