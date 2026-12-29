@@ -1,5 +1,7 @@
 /** One room per server. No cursor, draft or note enters a thread's history. */
 import {
+  type BoardStroke,
+  editBoard,
   LIVE_MAX_BYTES,
   LIVE_MAX_RATE,
   LiveClientMessage,
@@ -32,6 +34,9 @@ interface Window {
   lastTyping: number;
   /** Rebuild visibility on membership changes, never on the pointer hot path. */
   viewers: Set<Window>;
+  /** Shared only by windows with identical thread and audience. Last departure drops the board. */
+  board: { strokes: readonly BoardStroke[] };
+  drawing: boolean;
   send: (message: LiveServerMessage) => void;
   close: () => void;
 }
@@ -61,7 +66,7 @@ export function makeLiveRoom(
         peers.push(from.peer);
       } else from.viewers.delete(to);
     }
-    to.send({ type: "here", peers });
+    to.send({ type: "here", peers, ...(to.peer.thread ? { boardThread: to.peer.thread } : {}) });
   }
 
   function announce(from: Window) {
@@ -125,6 +130,8 @@ export function makeLiveRoom(
       lastFrame: now,
       lastTyping: 0,
       viewers: new Set(),
+      board: { strokes: [] },
+      drawing: false,
       send,
       close() {
         if (!windows.delete(client)) return;
@@ -138,6 +145,7 @@ export function makeLiveRoom(
     let rateStart = now;
     let frames = 0;
     let lastPoint = -Infinity;
+    let lastSync = -Infinity;
 
     const receive = Effect.fnUntraced(function* (frame: string | Uint8Array, time: number) {
       if (!windows.has(client)) return;
@@ -162,6 +170,7 @@ export function makeLiveRoom(
         if (first) refreshSharing();
         if (!first && name === client.peer.name && msg.visible === client.visible) return;
         client.visible = msg.visible;
+        if (!msg.visible) client.drawing = false;
         client.peer = { ...client.peer, name, ...(msg.visible ? {} : cleared) };
         if (first) here(client);
         announce(client);
@@ -176,15 +185,43 @@ export function makeLiveRoom(
         const readers = family ? readAudience()(family) : new Set<string>();
         const allowed = family !== null && (client.link === null || readers.has(client.link));
         client.family = allowed ? family : null;
-        client.audience = listed(readers);
+        const audience = listed(readers);
+        const sibling =
+          allowed &&
+          [...windows].find(
+            (other) => other.peer.thread === msg.thread && other.audience === audience,
+          );
+        // A wake-up probes the same thread with another open, even during a pen drag.
+        if (!sibling || sibling.board !== client.board) client.drawing = false;
+        client.board = sibling ? sibling.board : { strokes: [] };
+        client.audience = audience;
         client.peer = { ...client.peer, thread: allowed ? msg.thread : null, ...cleared };
         here(client);
         announce(client);
         return;
       }
       const { thread, name } = client.peer;
+      if (msg.type === "boardSync") {
+        if (thread && time - lastSync >= 100) {
+          lastSync = time;
+          client.send({ type: "boardSync", thread, self: id, strokes: client.board.strokes });
+        }
+        return;
+      }
       if (!client.visible || !thread) return;
       switch (msg.type) {
+        case "board": {
+          const { edit } = msg;
+          if (edit.tool === "draw" && !client.drawing) return;
+          if (edit.tool !== "pointer") {
+            client.drawing = edit.tool === "start" || edit.tool === "draw";
+            client.board.strokes = editBoard(client.board.strokes, id, edit);
+          }
+          const event = { type: "board", thread, author: id, edit } as const;
+          if (edit.tool !== "pointer") client.send(event);
+          broadcast(client, event);
+          return;
+        }
         case "move":
         case "press":
           client.peer = { ...client.peer, at: msg.at };

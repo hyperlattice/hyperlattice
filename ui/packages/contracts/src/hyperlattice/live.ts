@@ -40,6 +40,64 @@ export const LiveTyping = Schema.Struct({
 });
 export type LiveTyping = typeof LiveTyping.Type;
 
+export const LivePeerId = Schema.String.pipe(Schema.brand("LivePeerId"));
+export type LivePeerId = typeof LivePeerId.Type;
+
+const coordinate = (maximum: number) => Schema.Int.check(Schema.isBetween({ minimum: 0, maximum }));
+const BoardPoint = Schema.Struct({ x: coordinate(1000), y: coordinate(625) });
+export type BoardPoint = typeof BoardPoint.Type;
+const ink = Schema.Literals(["Slate", "Blue", "Rose", "Green", "Orange"]);
+const BoardStroke = Schema.Struct({
+  author: LivePeerId,
+  ink,
+  points: Schema.Array(BoardPoint),
+});
+export type BoardStroke = typeof BoardStroke.Type;
+const BoardEdit = Schema.Union([
+  Schema.Struct({ tool: Schema.Literal("start"), ink, at: BoardPoint }),
+  Schema.Struct({ tool: Schema.Literal("draw"), at: BoardPoint }),
+  Schema.Struct({ tool: Schema.Literal("pointer"), at: Schema.NullOr(BoardPoint) }),
+  Schema.Struct({ tool: Schema.Literal("undo") }),
+  Schema.Struct({ tool: Schema.Literal("clear") }),
+]);
+export type BoardEdit = typeof BoardEdit.Type;
+
+/** Apply in server order. Limit even a single uninterrupted pen drag and keep snapshots bounded. */
+export function editBoard(
+  strokes: readonly BoardStroke[],
+  author: LivePeerId,
+  edit: BoardEdit,
+): readonly BoardStroke[] {
+  switch (edit.tool) {
+    case "pointer":
+      return strokes;
+    case "clear":
+      return [];
+    case "undo": {
+      const last = strokes.findLastIndex((stroke) => stroke.author === author);
+      return last < 0 ? strokes : strokes.filter((_, index) => index !== last);
+    }
+    case "start":
+      return [...strokes.slice(-255), { author, ink: edit.ink, points: [edit.at] }];
+    case "draw": {
+      const last = strokes.findLastIndex((stroke) => stroke.author === author);
+      const stroke = strokes[last];
+      if (!stroke) return strokes;
+      // Pointer-up often repeats the last sample. Preserve a single tap as a dot.
+      const previous = stroke.points.at(-1);
+      if (previous?.x === edit.at.x && previous.y === edit.at.y) return strokes;
+      const next = [...strokes];
+      next[last] = { ...stroke, points: [...stroke.points, edit.at].slice(-8192) };
+      let remaining = 8192;
+      for (let index = next.length - 1; index >= 0; index--) {
+        remaining -= next[index]!.points.length;
+        if (remaining < 0) return next.slice(index + 1);
+      }
+      return next;
+    }
+  }
+}
+
 export const LiveClientMessage = Schema.Union([
   /**
    * Must come first, and again when it changes. The server uses the name only for the owner's own
@@ -53,6 +111,8 @@ export const LiveClientMessage = Schema.Union([
   }),
   /** Which thread is on screen. Forgets the pointer and the typing in the last one. */
   Schema.Struct({ type: Schema.Literal("open"), thread: Schema.NullOr(ThreadId) }),
+  Schema.Struct({ type: Schema.Literal("boardSync") }),
+  Schema.Struct({ type: Schema.Literal("board"), edit: BoardEdit }),
   Schema.Struct({ type: Schema.Literal("move"), at: Schema.NullOr(LivePoint) }),
   Schema.Struct({ type: Schema.Literal("press"), at: LivePoint }),
   /** The place at the top of the chat, for those who follow. */
@@ -68,9 +128,6 @@ export const LiveClientMessage = Schema.Union([
 export type LiveClientMessage = typeof LiveClientMessage.Type;
 
 /** One window of one person. */
-export const LivePeerId = Schema.String.pipe(Schema.brand("LivePeerId"));
-export type LivePeerId = typeof LivePeerId.Type;
-
 export const LivePeer = Schema.Struct({
   id: LivePeerId,
   name: Schema.String,
@@ -85,8 +142,25 @@ export const LivePeer = Schema.Struct({
 export type LivePeer = typeof LivePeer.Type;
 
 export const LiveServerMessage = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("boardSync"),
+    thread: ThreadId,
+    self: LivePeerId,
+    strokes: Schema.Array(BoardStroke),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("board"),
+    thread: ThreadId,
+    author: LivePeerId,
+    edit: BoardEdit,
+  }),
   /** The answer to the first `hello`, and to each `open`: everyone else this client may see. */
-  Schema.Struct({ type: Schema.Literal("here"), peers: Schema.Array(LivePeer) }),
+  Schema.Struct({
+    type: Schema.Literal("here"),
+    peers: Schema.Array(LivePeer),
+    /** Only after an authorized open, on servers that understand board messages. */
+    boardThread: Schema.optionalKey(ThreadId),
+  }),
   /** Someone came, went to another thread or changed their name. */
   Schema.Struct({ type: Schema.Literal("peer"), peer: LivePeer }),
   Schema.Struct({ type: Schema.Literal("left"), id: LivePeerId }),

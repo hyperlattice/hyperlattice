@@ -12,6 +12,7 @@ export type Own =
 export interface BackgroundOptions {
   readonly show: "none" | SceneName | "own";
   readonly area: "window" | "chat";
+  readonly fit: "contain" | "cover";
   /** Percent. */
   readonly strength: number;
   /** Percent of the normal speed. 0 is a still picture. */
@@ -41,6 +42,7 @@ export const LIMITS = {
 export const DEFAULTS: BackgroundOptions = {
   show: "none",
   area: "window",
+  fit: "cover",
   strength: 70,
   speed: 100,
   blur: 0,
@@ -94,6 +96,7 @@ export function parseOptions(stored: string | null): BackgroundOptions {
   return {
     show: scene ?? (value.show === "own" && own !== null ? "own" : "none"),
     area: value.area === "chat" ? "chat" : "window",
+    fit: value.fit === "contain" ? "contain" : "cover",
     strength: number("strength"),
     speed: number("speed"),
     blur: number("blur"),

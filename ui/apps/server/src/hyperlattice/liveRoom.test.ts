@@ -41,6 +41,84 @@ function setup() {
 }
 
 describe("live room", () => {
+  const start = {
+    type: "board",
+    edit: { tool: "start", ink: "Blue", at: { x: 20, y: 30 } },
+  };
+  const draw = { type: "board", edit: { tool: "draw", at: { x: 70, y: 80 } } };
+  const sync = { type: "boardSync" };
+
+  it("orders concurrent strokes, echoes edits and only undoes the sender's work", () => {
+    const { join } = setup();
+    const owner = join(null);
+    const guest = join("Lee");
+    const elsewhere = join("Sam", "other");
+    owner.send(start);
+    const echo = owner.messages.at(-1);
+    expect(echo).toMatchObject(start);
+    expect(guest.messages.at(-1)).toEqual(echo);
+    guest.send({ ...start, edit: { ...start.edit, ink: "Rose" } });
+    guest.send({ type: "board", edit: { tool: "draw", at: start.edit.at } });
+    owner.send({ type: "open", thread });
+    owner.send(draw);
+    guest.send({ type: "board", edit: { tool: "pointer", at: draw.edit.at } });
+    expect(owner.messages.at(-1)).toMatchObject({ edit: { tool: "pointer" } });
+    expect(elsewhere.messages).toHaveLength(2);
+    const late = join("Sam");
+    late.send(sync);
+    expect(late.messages.at(-1)).toMatchObject({
+      type: "boardSync",
+      strokes: [
+        { ink: "Blue", points: [start.edit.at, draw.edit.at] },
+        { ink: "Rose", points: [start.edit.at] },
+      ],
+    });
+    owner.send({ type: "board", edit: { tool: "undo" } });
+    late.send(sync, 200);
+    expect(late.messages.at(-1)).toMatchObject({ strokes: [{ ink: "Rose" }] });
+    guest.send({ type: "board", edit: { tool: "clear" } });
+    late.send(sync, 400);
+    expect(late.messages.at(-1)).toMatchObject({ strokes: [] });
+  });
+
+  it("allows hidden viewers to read only and drops drawings with the last viewer", () => {
+    const { join } = setup();
+    const owner = join(null);
+    const hidden = join("Sam");
+    hidden.send({ type: "hello", name: "Sam", visible: false });
+    owner.send(start);
+    hidden.send({ type: "board", edit: { tool: "clear" } });
+    hidden.send(sync);
+    expect(hidden.messages.at(-1)).toMatchObject({ strokes: [{ ink: "Blue" }] });
+    owner.close();
+    hidden.close();
+    const back = join(null);
+    back.send(sync);
+    expect(back.messages.at(-1)).toMatchObject({ strokes: [] });
+  });
+
+  it("never forwards a private board to a newly authorized guest", () => {
+    const { join, shared } = setup();
+    const owner = join(null, "private");
+    owner.send(start);
+    const denied = join("Lee", "private");
+    denied.send(sync);
+    denied.send(start);
+    expect(denied.messages).toHaveLength(2);
+    shared.add("personal");
+    const guest = join("Sam", "private");
+    guest.send(sync);
+    expect(guest.messages.at(-1)).toMatchObject({ strokes: [] });
+    expect(owner.stop).toHaveBeenCalledOnce();
+  });
+
+  it("rejects out-of-bounds board coordinates", () => {
+    const { join } = setup();
+    const guest = join("Lee");
+    guest.send({ type: "board", edit: { tool: "draw", at: { x: 0, y: 626 } } });
+    expect(guest.stop).toHaveBeenCalledOnce();
+  });
+
   it("uses the authenticated guest name and limits clicks and drafts to this thread", () => {
     const { join } = setup();
     const owner = join(null);
@@ -54,7 +132,10 @@ describe("live room", () => {
     guest.send(typing);
     expect(owner.messages.at(-2)).toMatchObject({ type: "press", at });
     expect(owner.messages.at(-1)).toMatchObject(typing);
-    expect(elsewhere.messages).toEqual(Array(2).fill({ type: "here", peers: [] }));
+    expect(elsewhere.messages).toEqual([
+      { type: "here", peers: [] },
+      { type: "here", peers: [], boardThread: "other" },
+    ]);
     guest.send({ type: "open", thread: "other" });
     expect(owner.messages.at(-1)).toMatchObject({ type: "left" });
     expect(elsewhere.messages.at(-1)).toMatchObject({
@@ -71,7 +152,11 @@ describe("live room", () => {
     owner.send({ type: "press", at });
     expect(guest.messages).toEqual(Array(2).fill({ type: "here", peers: [] }));
     shared.add("personal");
-    expect(join("Sam", "private").messages.at(-1)).toEqual({ type: "here", peers: [] });
+    expect(join("Sam", "private").messages.at(-1)).toEqual({
+      type: "here",
+      peers: [],
+      boardThread: "private",
+    });
     expect(owner.stop).toHaveBeenCalledOnce();
   });
 

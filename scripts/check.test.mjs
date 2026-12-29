@@ -4,7 +4,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { after, beforeEach, test } from "node:test";
+import { after, before, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const here = fileURLToPath(new URL("..", import.meta.url));
@@ -40,22 +40,36 @@ const check = (...args) => {
   return stderr;
 };
 
-beforeEach(() => {
-  rmSync(join(root, ".git"), { recursive: true, force: true });
+function restoreFiles() {
   rmSync(join(root, "ui"), { recursive: true, force: true });
   for (const file of FILES) {
     mkdirSync(dirname(join(root, file)), { recursive: true });
     cpSync(join(here, file), join(root, file));
   }
   write("AGENTS.md", "# Notes\n");
+}
+
+// Only the files under test vary. Reuse the same two immutable commits for every case.
+before(() => {
+  restoreFiles();
   git("init", "-q");
   git("add", "-A");
   git("commit", "-qm", "base");
   git("branch", "base");
   git("commit", "-qm", "work", "--allow-empty");
 });
+beforeEach(restoreFiles);
 
 test("accepts the repository as it is", () => assert.equal(check(), ""));
+
+test("rejects links back to upstream services, including downloads and sign-in prompts", () => {
+  const links = ["https://app.t3.codes/", "//t3.tools/download", "Sign in to T3 Connect"];
+  for (const [index, url] of links.entries()) {
+    write(`ui/apps/web/src/hyperlattice/Help${index}.tsx`, `export const help = "${url}";`);
+  }
+  const problems = check();
+  for (const index of links.keys()) assert.ok(problems.includes(`Help${index}.tsx: remove the upstream service`));
+});
 
 test("an old client must be able to call, or VERSION goes up", () => {
   edit(PROTOCOL, "    Unlink {\n        device: String,", "    Unlink {\n        device: String,\n        wipe: bool,");

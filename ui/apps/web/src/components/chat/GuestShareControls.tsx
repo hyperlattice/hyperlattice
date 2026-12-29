@@ -68,7 +68,7 @@ export function GuestShareDialogHost() {
 type CreateState =
   | { readonly status: "idle" }
   | { readonly status: "creating" }
-  | { readonly status: "created"; readonly url: string }
+  | { readonly status: "created"; readonly url: string; readonly share: ThreadGuestShare }
   | { readonly status: "failed"; readonly message: string };
 
 function GuestShareDialog({
@@ -94,6 +94,9 @@ function GuestShareDialog({
     },
   });
   const [state, setState] = useState<CreateState>({ status: "idle" });
+  const expired = useDeadlinePassed(
+    state.status === "created" ? Date.parse(state.share.expiresAt) : null,
+  );
 
   const create = async () => {
     setState({ status: "creating" });
@@ -102,7 +105,7 @@ function GuestShareDialog({
       input: { threadId: threadRef.threadId },
     });
     if (result._tag === "Success") {
-      setState({ status: "created", url: result.value.url });
+      setState({ status: "created", url: result.value.url, share: result.value.share });
       return;
     }
     if (isAtomCommandInterrupted(result)) {
@@ -133,30 +136,41 @@ function GuestShareDialog({
               The guest sees the thread as you do, including command output and the agent&apos;s
               reasoning. Each message they send waits for you.
             </T>{" "}
-            They only need a browser: while the link is open, this thread has a temporary public
-            address from Cloudflare.
+            <T>
+              One guest can join in a browser through a temporary public address. Access ends
+              30 minutes after you create the link, even if the guest is still connected.
+            </T>
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
           {state.status === "created" ? (
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Input
                 data-broadcast-field
                 readOnly
                 aria-label={gt`Guest link`}
+                className="min-w-0 flex-1"
                 value={state.url}
                 onFocus={(event) => event.currentTarget.select()}
               />
-              <Button size="sm" variant="outline" onClick={() => copyToClipboard(state.url)}>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={expired}
+                onClick={() => copyToClipboard(state.url)}
+              >
                 {isCopied ? <CheckIcon /> : <CopyIcon />}
                 {isCopied ? gt`Copied` : gt({ context: "verb, copy the link" })`Copy`}
               </Button>
+              <p role="status" className="w-full text-xs text-muted-foreground">
+                {expired ? gt`Guest link expired` : <ExpiryTime expiresAt={state.share.expiresAt} />}
+              </p>
             </div>
           ) : (
             <p className="text-muted-foreground text-sm">
               {activeShare !== null
                 ? gt`A new link ends the current one.`
-                : gt`The link works once and expires in 24 hours.`}
+                : gt`Keep this computer online. Only share the link with someone you trust.`}
             </p>
           )}
           {state.status === "failed" ? (
@@ -204,7 +218,7 @@ export function GuestShareIndicator({ threadRef }: { readonly threadRef: ScopedT
   const [closing, setClosing] = useState(false);
   if (share === null) return null;
   return (
-    <div className="flex shrink-0 items-center gap-1 text-muted-foreground text-xs">
+    <div className="flex min-w-0 items-center gap-1 text-muted-foreground text-xs">
       <UserIcon aria-hidden className="size-3.5" />
       <GuestShareStatus share={share} />
       <Button
@@ -226,6 +240,12 @@ export function GuestShareIndicator({ threadRef }: { readonly threadRef: ScopedT
   );
 }
 
+function ExpiryTime({ expiresAt }: { readonly expiresAt: string }) {
+  const gt = useGT();
+  const time = new Date(expiresAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return <time dateTime={expiresAt}>{gt`Ends at ${{ time }}`}</time>;
+}
+
 function GuestShareStatus({ share }: { readonly share: ThreadGuestShare }) {
   const gt = useGT();
   const expired = useDeadlinePassed(Date.parse(share.expiresAt));
@@ -238,10 +258,10 @@ function GuestShareStatus({ share }: { readonly share: ThreadGuestShare }) {
     );
   }
   return (
-    <span>
+    <span className="min-w-0 truncate">
       {share.guestName !== null
         ? gt`${{ guestName: share.guestName }} is a guest`
-        : gt`Guest link active`}
+        : gt`Guest link active`} · <ExpiryTime expiresAt={share.expiresAt} />
     </span>
   );
 }

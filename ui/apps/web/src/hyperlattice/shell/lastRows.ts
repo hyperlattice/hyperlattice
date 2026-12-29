@@ -27,7 +27,8 @@ export function rememberRows(rows: readonly Recent[], machines: readonly Machine
     const machine = new URLSearchParams(entry.path.split("?")[1]).get("machine");
     if (machine === null || !yours.includes(machine)) continue;
     // Nobody knows whether they still work by then.
-    kept.push({ ...entry, busy: false, needs: null });
+    const { nativeId: _, ...cached } = entry;
+    kept.push({ ...cached, busy: false, needs: null });
     if (kept.length === KEPT) break;
   }
   try {

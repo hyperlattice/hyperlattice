@@ -19,6 +19,7 @@ import { useHost } from "../people-state";
 import { showFirst } from "./jump";
 import { type Changed, changedSince, loadAround } from "./read";
 import { stateNow, summarize, type Summary } from "./summary";
+import { SharedThread } from "./SharedThread";
 import { AWAY_MS, useVisit } from "./useVisit";
 import type { Visit } from "./visits";
 
@@ -29,7 +30,7 @@ type Place = { environment: EnvironmentId; thread: ThreadId };
 type Props = Place & {
   /** The chat's column, where its timeline is. */
   root: RefObject<HTMLElement | null>;
-  /** Where it shows. It adds nothing there if you missed nothing. */
+  /** The status area above the composer. */
   lane: HTMLElement | null;
 };
 
@@ -45,19 +46,25 @@ export function CatchUp({ environment, thread, root, lane }: Props) {
   const first = before === null && host !== null;
   // Until the links are known, nobody can say who wrote what.
   if (links === null && isTauri()) return null;
-  if (lane === null || dismissed === visit.arrived || !(away || first)) return null;
+  const showMissed = dismissed !== visit.arrived && (away || first);
+  if (lane === null || (!showMissed && host === null)) return null;
   return createPortal(
-    <Missed
-      key={visit.arrived}
-      environment={environment}
-      thread={thread}
-      root={root}
-      before={before}
-      until={visit.until}
-      me={links?.person.name ?? null}
-      host={host}
-      dismiss={() => setDismissed(visit.arrived)}
-    />,
+    <>
+      {showMissed && (
+        <Missed
+          key={visit.arrived}
+          environment={environment}
+          thread={thread}
+          root={root}
+          before={before}
+          until={visit.until}
+          me={links?.person.name ?? null}
+          host={host}
+          dismiss={() => setDismissed(visit.arrived)}
+        />
+      )}
+      {host !== null && <SharedThread environment={environment} thread={thread} host={host} />}
+    </>,
     lane,
   );
 }

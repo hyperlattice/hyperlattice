@@ -1,4 +1,5 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { defaultDestination } from "../hyperlattice/apps/apps";
 import { type M, msg, T, useGT, useMessages, plural, part } from "gt-react";
 import {
   AppResults,
@@ -161,6 +162,7 @@ import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import {
   useEnvironmentIdentities,
+  readEnvironment,
   useConnectedEnvironmentIds,
   useEnvironmentMachines,
   usePrimaryEnvironmentId,
@@ -1714,7 +1716,39 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
 
   const navigateToAppThread = (path: string) => {
     if (isMobile) setOpenMobile(false);
-    router.history.push(path);
+    const row =
+      recent.known && !recent.error
+        ? [...recent.rows, ...recent.found].find((row) => row.path === path)?.app
+        : undefined;
+    const destination = row?.nativeId && row.appId && defaultDestination(row);
+    if (destination && row) {
+      router.history.push(destination, { adeThread: { path, title: row.title } });
+    } else router.history.push(path);
+  };
+
+  const selectThread = (ref: ScopedThreadRef) => {
+    const destination = ref.environmentId === primaryEnvironmentId && defaultDestination();
+    const thread = destination && threadByKeyRef.current.get(scopedThreadKey(ref));
+    const local = thread && readEnvironment(ref.environmentId);
+    if (
+      !destination ||
+      !thread ||
+      !local ||
+      local.relayManaged ||
+      local.connection.phase !== "connected" ||
+      !local.displayUrl?.startsWith("http://127.0.0.1:") ||
+      !projectByKey.has(`${ref.environmentId}:${thread.projectId}`)
+    ) {
+      navigateToThread(ref);
+      return;
+    }
+    if (isMobile) setOpenMobile(false);
+    clearSelection();
+    const path = router.buildLocation({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(ref),
+    }).href;
+    router.history.push(destination, { adeThread: { path, title: thread.title } });
   };
 
   const navigateToDraft = (draftId: DraftId, state?: HistoryState) => {
@@ -1894,7 +1928,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         if (!terminalOpen) composerRef?.current?.focusAtEnd();
       }
     }
-    navigateToThread(threadRef);
+    if (event.altKey) navigateToThread(threadRef);
+    else selectThread(threadRef);
     if (routeThreadKey !== threadKey) return;
     const doc = event.currentTarget.ownerDocument;
     restoreFocusOnThreadReenter(threadRef, doc);
@@ -4284,7 +4319,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           projectNames={projectDisplayNameByKey}
                           agents={providerEntriesByEnvironment}
                           jumpLabels={showJumpHints && !showsEvery ? jumpLabelByKey : null}
-                          onOpen={navigateToThread}
+                          onOpen={selectThread}
                           onOpenApp={navigateToAppThread}
                           onMenu={handleThreadContextMenu}
                           rename={

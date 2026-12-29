@@ -20,7 +20,6 @@ memchr.workspace = true
 open.workspace = true
 rayon.workspace = true
 rusqlite.workspace = true
-rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -32,8 +31,8 @@ uuid.workspace = true
 xxhash-rust.workspace = true
 zstd.workspace = true
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-sysinfo.workspace = true
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 sha1.workspace = true

@@ -31,8 +31,9 @@ function Continue({ session, machine }: { session: string; machine: string }) {
     Promise.all([ask<Session[]>("threads"), ask<Machine[]>("machines")])
       .then(([threads, machines]) => {
         // Its app is on that computer.
-        if (current && machines[0]?.id === machine) {
-          setThread(threads.find(({ id }) => id === session));
+        const here = machines[0];
+        if (current && here?.id === machine && here.owner === null && here.online) {
+          setThread(threads.find((row) => row.id === session && row.machine === machine));
         }
       })
       // The transcript says what is wrong.

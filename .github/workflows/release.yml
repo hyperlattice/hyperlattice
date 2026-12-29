@@ -29,12 +29,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Cargo reads every member manifest, including the desktop crate.
+          sparse-checkout: |
+            .cargo
+            apps/desktop/src-tauri
+            crates
+            scripts
+            vendor
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
       - name: Install musl build tools
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: |
@@ -52,6 +57,9 @@ jobs:
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: pwsh
         run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p hyperlattice
       - name: Package binaries and checksum
@@ -83,7 +91,27 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+  interface:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: ./.github/actions/install-ui
+      - name: Build and check the server and web client once
+        working-directory: ui
+        run: npx --yes pnpm@12.26.0 run build
+      # Keep this intermediate artifact outside the publish job's hyperlattice-* glob.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-interface
+          path: ui/apps/server/dist/
+          include-hidden-files: true
+          if-no-files-found: error
+
   desktop:
+    needs: interface
     strategy:
       fail-fast: false
       matrix:
@@ -99,10 +127,15 @@ jobs:
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
       - uses: ./.github/actions/install-ui
-      - name: Build the web client and stage the desktop runtime
+        with:
+          runtime-only: 'true'
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-interface
+          path: ui/apps/server/dist
+      - name: Stage the host Node executable and native runtime packages
         shell: bash
         run: |
-          (cd ui && npx --yes pnpm@12.26.0 run build)
           curl -fsSL --retry 3 "https://raw.githubusercontent.com/nodejs/node/$(node -v)/LICENSE" -o node-license.txt
           node scripts/stage-desktop.mjs node-license.txt
       # The installers are not signed yet, so Windows and macOS warn before opening them.

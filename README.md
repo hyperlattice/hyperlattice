@@ -33,7 +33,8 @@ To bring in a teammate, both of you need the app running:
 2. They click **+**, choose **I have a link**, paste it and connect.
 3. They click your name to see the threads you share. To change what they see, click their name, then **Share projects**.
 
-- **People** links your computers or invites a teammate. To share just one thread in a browser, choose **Share with guest** from the thread menu.
+- **People** links your computers or invites a teammate. For a single browser guest, choose **Share with guest** from a thread menu. A one-use link gives access for 30 minutes from creation, including command output. Approve each proposed message, or choose **Stop sharing** to end access early.
+- **Summary & save** opens a local recap of a teammate’s thread. Save the recap or the loaded conversation as text. Load older history first if the recap says it is partial. Copies remain on your device after sharing stops.
 - **Profile pictures** appear beside your name on linked computers. Right-click your own entry in **People**, choose **Edit your profile**, then add, change or remove your picture. Hyperlattice shares a small square thumbnail and keeps the original file on your computer.
 - **Team** shows which agents need attention and where teammates may be editing the same files. Filter by person, project, branch, title or agent. Overlap warnings cover a limited set of recent threads, so check with your teammate before editing.
 - **Hand off to…** in a thread's menu prepares an editable brief. Remove anything private before sending it. The recipient can choose **Continue in my project** to prepare a draft. Sharing a brief alone does not grant access to the thread.
@@ -42,7 +43,10 @@ To bring in a teammate, both of you need the app running:
 - **Live** shows cursors, clicks, and typing on linked desktops. Follow a teammate or Alt-click a message to point it out. Drafts stay private unless you enable sharing for that thread.
 - **AI sharing** is chosen per person. The model picker shows whose usage each choice draws on. Without one, someone only watches the threads you share: they can't start, change or stop anything. Agents can look up what the others are changing.
 - **Apps** lists installed tools such as Capy, Claude Desktop, Cursor, VS Code and JetBrains IDEs. Click **+** next to **Apps** to choose one or add a web address. Command-line tools such as Claude Code and Codex CLI open in a separate terminal. Detection uses standard installation locations and commands on your path. A custom installation may be missed.
-- **Backgrounds** puts moving ASCII art or your own picture, GIF or video behind the app, under **Settings → Appearance**.
+- **Default ADE** in **Apps** opens local threads in your chosen development environment. Compatible sessions open directly. Choose **View thread** to return to the conversation. The app menu also offers aspect ratios and an expanded view.
+- **Terminal** opens a shell in the thread. On narrow screens, switch sessions from the drawer. Focus its resize handle and use the arrow keys, Home or End to change height.
+- **Shared whiteboard** in **Live** lets teammates draw, point and undo their own strokes. Copy a drawing to paste into an agent message or save a PNG before everyone leaves. The board holds recent strokes in memory while the group is connected.
+- **Settings → Appearance** offers **Theme from image** with light and dark previews processed locally. Backgrounds can fit an entire picture, GIF or video or fill the window.
 - **Shared skills and themes** lets you exchange color palettes and review skills before installing them. Check each file because agents can run scripts.
 
 Only link people you trust. In each project you share, a teammate sees new threads only, unless you also show the old ones, and you can hide single threads. What they see is not redacted, so don't share threads that contain secrets. They can run your agents only if you turn that on for them, one AI at a time. Those agents run on your computer with your account, can edit files and may read files outside the project. Many personal plans do not allow others to use them, so check your provider's terms first.

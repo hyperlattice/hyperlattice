@@ -440,6 +440,14 @@ export function BackgroundSettings() {
           <div>
             {isFile ? (
               <SwitchRow
+                title="Fit whole picture"
+                description="Keep the original proportions. Leave space at the edges instead of cropping."
+                checked={options.fit === "contain"}
+                onChange={(fit) => setOptions({ fit: fit ? "contain" : "cover" })}
+              />
+            ) : null}
+            {isFile ? (
+              <SwitchRow
                 title="Turn into ASCII"
                 description="Draw the picture with characters. GIFs and videos keep moving."
                 checked={options.ascii}

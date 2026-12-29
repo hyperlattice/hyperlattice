@@ -1,6 +1,8 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useSyncExternalStore } from "react";
 import * as v from "valibot";
+import { create } from "zustand";
+import { persist } from "zustand/middleware";
 
 import { describe } from "../links";
 import type { Area } from "./place";
@@ -114,7 +116,9 @@ async function loadPages() {
     next.length === snapshot.pages.length &&
     next.every(({ id, site, secure, loading }, index) => {
       const old = snapshot.pages[index];
-      return old?.id === id && old.site === site && old.secure === secure && old.loading === loading;
+      return (
+        old?.id === id && old.site === site && old.secure === secure && old.loading === loading
+      );
     })
   ) {
     return;
@@ -176,13 +180,38 @@ export function shelves({ mine, more }: Apps) {
 
 export const useApps = () => useSyncExternalStore(subscribe, () => snapshot);
 
+export const useDefaultAde = create<{ id: AppId | null }>()(
+  persist((): { id: AppId | null } => ({ id: null }), { name: "hyperlattice:default-ade" }),
+);
+
+export const canDefault = (app: App) => app.installed && !app.terminal && app.site === null;
+
+declare module "@tanstack/react-router" {
+  interface HistoryState {
+    adeThread?: { path: string; title: string };
+  }
+}
+
+/** Only a fresh local, matching session can supply a deep link. Never turn a thread
+ * selection into a request for a new conversation, or send its folder to another app. */
+export function defaultDestination(source?: { appId: AppId | null; nativeId?: string }) {
+  const { id } = useDefaultAde.getState();
+  if (!id || !isTauri() || snapshot.problem !== null) return null;
+  const app = snapshot.apps?.mine.find((item) => item.id === id && canDefault(item));
+  if (!app) return null;
+  const native = source?.appId === id ? source.nativeId : undefined;
+  return appPath(id, {
+    thread: app.threads && native && /^[a-f0-9-]{9,64}$/i.test(native) ? native : undefined,
+  });
+}
+
 async function change(call: Call) {
   const reply = await ask(call);
   await load(true);
   return reply;
 }
 
-export type Action = "back" | "forward" | "reload" | "outside" | "close";
+export type Action = "back" | "forward" | "reload" | "outside" | "close" | { zoom: number };
 
 /** What an app should show once it is open. Nothing leaves it as it was. */
 export type Ask = {
@@ -249,6 +278,7 @@ export const theApp = {
   remove: async (id: AppId) => {
     await invoke("forget_app", { id });
     await change({ method: "remove_app", params: { id } });
+    if (useDefaultAde.getState().id === id) useDefaultAde.setState({ id: null });
     await loadPages();
   },
 };

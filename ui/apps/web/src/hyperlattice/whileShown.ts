@@ -5,22 +5,33 @@
 export function whileShown(run: () => Promise<void>, delay: number, doc = document): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let busy = false;
+  let pending = false;
   let stopped = false;
+
   const again = async () => {
-    busy = true;
-    try {
-      await run();
-    } finally {
-      busy = false;
-      if (!stopped && !doc.hidden) timer = setTimeout(() => void again(), delay);
+    if (stopped || doc.hidden) return;
+    if (busy) {
+      pending = true;
+      return;
     }
+    busy = true;
+    do {
+      pending = false;
+      try {
+        await run();
+      } catch {
+        // A failed read should not stop the next refresh.
+      }
+    } while (pending && !stopped && !doc.hidden);
+    busy = false;
+    if (!stopped && !doc.hidden) timer = setTimeout(() => void again(), delay);
   };
   const changed = () => {
     clearTimeout(timer);
-    if (!doc.hidden && !busy) void again();
+    void again();
   };
-  if (!doc.hidden) void again();
   doc.addEventListener("visibilitychange", changed);
+  void again();
   return () => {
     stopped = true;
     clearTimeout(timer);

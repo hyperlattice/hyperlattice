@@ -9,6 +9,8 @@ import type {
 import { EyeOffIcon, MousePointer2Icon, RadioIcon, XIcon } from "lucide-react";
 import {
   Fragment,
+  lazy,
+  Suspense,
   type ReactNode,
   type RefObject,
   useCallback,
@@ -39,6 +41,10 @@ import { readLinks, useLinks } from "./links";
 import { sees } from "./people/seen";
 import { LivePointers } from "./LivePointers";
 import { byName, type DraftChange, LiveSession, type Lost, typingSession } from "./liveSession";
+
+const Whiteboard = lazy(() =>
+  import("./Whiteboard").then(({ Whiteboard }) => ({ default: Whiteboard })),
+);
 
 type Props = {
   environment: EnvironmentId;
@@ -147,11 +153,15 @@ function Room({
 }) {
   // It outlives its connections, so whom you follow and who was here stay known.
   const [session] = useState(() => new LiveSession(thread, isShared));
-  const { connected, reconnecting, peers, leaving, leader, lost } = useSyncExternalStore(
+  const { connected, boardReady, reconnecting, peers, leaving, leader, lost } = useSyncExternalStore(
     session.watch,
     session.read,
   );
   const [visible, setVisible] = useState(() => localStorage.getItem(HIDE) !== "1");
+  const writers = useSyncExternalStore(session.watch, session.readWriters);
+  // Keep the connection after closing the dialog so a solo sketch survives until someone joins.
+  const [board, setBoard] = useState<boolean | null>(null);
+  const [unseen, setUnseen] = useState(false);
   // Deliberately forget this when leaving the thread, even if the composer saves its draft. Also
   // when the connection breaks: someone else may be there by the time it is back.
   const [shareText, setShareText] = useState(false);
@@ -162,7 +172,7 @@ function Room({
   const stopFollowing = useCallback(() => session.follow(null), [session]);
   const view = useOwnerWindow();
   // Never hang up on someone who is here, or on someone you follow who may come back.
-  const needed = !alone || leader !== null || peers.length > 0;
+  const needed = board !== null || !alone || leader !== null || peers.length > 0;
   const wanted = needed && online && !hidden;
   const waiting = reconnecting ? "Reconnecting…" : "Connecting…";
   const slow = useDelayedStatus(
@@ -193,8 +203,9 @@ function Room({
     () =>
       session.subscribe((event) => {
         if (event.type === "point") setPoint(event);
+        if (event.type === "board" && event.edit.tool === "start" && !board) setUnseen(true);
       }),
-    [session],
+    [session, board],
   );
   useEffect(() => {
     if (!point) return;
@@ -207,7 +218,6 @@ function Room({
     setShareText(false);
     localStorage.setItem(HIDE, next ? "0" : "1");
   };
-  const writers = peers.filter((peer) => peer.typing !== null);
   const faces = [...peers, ...leaving].sort(byName);
   const others = faces.length;
   const label = slow ?? (!visible ? "Hidden" : shareText ? "Sharing draft" : "Live");
@@ -240,6 +250,7 @@ function Room({
             <RadioIcon className={cn("size-3.5", connected && "text-success")} />
           )}
           <span className={shareText ? "" : "max-sm:hidden"}>{label}</span>
+          {unseen && <span aria-label="New drawing" className="size-2 rounded-full bg-primary" />}
         </PopoverTrigger>
         <PopoverPopup align="end" width="md">
           <PopoverTitle>Live in this thread</PopoverTitle>
@@ -293,6 +304,17 @@ function Room({
               );
             })}
           </div>
+          <Button
+            variant="secondary"
+            className="mb-3 w-full"
+            onClick={() => {
+              setOpen(false);
+              setUnseen(false);
+              setBoard(true);
+            }}
+          >
+            {unseen ? "View new drawing" : "Open shared whiteboard"}
+          </Button>
           <label className="flex cursor-pointer items-center justify-between gap-2 text-sm">
             Show my cursor and typing status
             <Switch size="sm" checked={visible} onCheckedChange={changeVisible} />
@@ -315,6 +337,18 @@ function Room({
           </p>
         </PopoverPopup>
       </Popover>
+      {board && (
+        <Suspense fallback={<span role="status">Opening whiteboard…</span>}>
+          <Whiteboard
+            session={session}
+            ready={boardReady}
+            connected={connected && online}
+            visible={visible}
+            peers={peers}
+            close={() => setBoard(false)}
+          />
+        </Suspense>
+      )}
       <LivePointers
         root={root}
         peers={peers}

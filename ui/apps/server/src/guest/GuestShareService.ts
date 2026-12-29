@@ -404,11 +404,12 @@ const make = Effect.gen(function* () {
     const shareId = GuestShareId.make(base64UrlEncode(yield* random.randomBytes(SHARE_ID_BYTES)));
     const opened = DateTime.toEpochMillis(yield* DateTime.now);
     const needed = Effect.gen(function* () {
-      const age = DateTime.toEpochMillis(yield* DateTime.now) - opened;
+      const now = DateTime.toEpochMillis(yield* DateTime.now);
       // The share is only saved after its address is known.
-      if (age < 60_000) return true;
+      if (now - opened < 60_000) return true;
       const { thread } = yield* orchestrator.getThreadRecords(input.threadId, []);
-      return thread.guestShare?.id === shareId && age < GUEST_SHARE_TTL_MS;
+      // Tunnel setup can take tens of seconds. Count the full lifetime from issuance.
+      return thread.guestShare?.id === shareId && now < Date.parse(thread.guestShare.expiresAt);
     }).pipe(Effect.orElseSucceed(() => false));
     const host =
       (yield* managedEndpoint.inspectConnector)?.hostname ??

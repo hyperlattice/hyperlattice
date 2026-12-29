@@ -32,17 +32,17 @@ function supports(list, platform) {
 
 function include(parent, destination, name, optional = false) {
   const paths = createRequire(join(parent, "package.json")).resolve.paths(name);
-  const found = paths.map((dir) => join(dir, name)).find((dir) => existsSync(join(dir, "package.json")));
+  const found = paths.find((dir) => existsSync(join(dir, name, "package.json")));
   if (!found && optional) return;
   if (!found) throw new Error(`Missing runtime package ${name} for ${parent}`);
-  const source = realpathSync(found);
-  const pkg = manifest(source);
-  if (optional && (!supports(pkg.os, process.platform) || !supports(pkg.cpu, process.arch))) return;
+  const source = realpathSync(join(found, name));
   const root = join(out, "node_modules", name);
   const target = installed.has(root) && installed.get(root) !== source
     ? join(destination, "node_modules", name)
     : root;
   if (installed.get(target) === source) return;
+  const pkg = manifest(source);
+  if (optional && (!supports(pkg.os, process.platform) || !supports(pkg.cpu, process.arch))) return;
   installed.set(target, source);
   cpSync(source, target, {
     recursive: true,

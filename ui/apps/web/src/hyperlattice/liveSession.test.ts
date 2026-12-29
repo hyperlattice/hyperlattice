@@ -139,6 +139,22 @@ const peer = (id: string, name: string, rest: object = {}) => ({
   ...rest,
 });
 
+it("only enables a board for the authorized thread and forgets it on disconnect", async () => {
+  using app = await live();
+  app.here();
+  expect(app.session.read().boardReady).toBe(false);
+  app.say({ type: "here", peers: [], boardThread: "thread" });
+  expect(app.session.read().boardReady).toBe(true);
+  const receive = vi.fn();
+  app.session.subscribe(receive);
+  const snapshot = { type: "boardSync", self: "me", strokes: [], thread: "thread" };
+  app.say({ ...snapshot, thread: "other" });
+  app.say(snapshot);
+  expect(receive).toHaveBeenCalledExactlyOnceWith(snapshot);
+  app.drop();
+  expect(app.session.read().boardReady).toBe(false);
+});
+
 it("retries by itself, more and more slowly, and says that it is reconnecting", async () => {
   using app = await live();
   expect(app.session.read()).toMatchObject({ connected: false, reconnecting: false });

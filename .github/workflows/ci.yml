@@ -15,6 +15,10 @@ permissions:
 jobs:
   cargo:
     runs-on: windows-latest
+    env:
+      # Skip debug symbols in CI while keeping debug assertions and overflow checks.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -24,8 +28,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace --no-fail-fast
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --no-fail-fast
 
   interface:
     runs-on: windows-latest
@@ -38,7 +42,8 @@ jobs:
         with:
           node-version: 24
       - name: Check the rules that no compiler sees
-        run: node --test scripts/check.test.mjs && node scripts/check.mjs
+        run: |
+          node --test "scripts/*.test.mjs" && node scripts/check.mjs && node benchmarks/instructions/probe.mjs ui/apps/web/src/hyperlattice/whileShown.ts
       - uses: ./.github/actions/install-ui
       - name: Test the interface's own parts
         shell: bash

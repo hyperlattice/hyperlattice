@@ -2331,7 +2331,6 @@ dependencies = [
  "sha2",
  "sonic-rs",
  "stats_alloc",
- "sysinfo",
  "tempfile",
  "tokio",
  "toml",
