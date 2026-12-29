@@ -6,7 +6,7 @@ import { RelativeTimeLabel } from "../../components/sidebar/SidebarThreadRow";
 import { SidebarHeaderIconButton } from "../../components/sidebar/SidebarThreadHeader";
 import { useSidebarMobile } from "../../components/ui/sidebar";
 import { cn } from "../../lib/utils";
-import { Initial } from "../Initial";
+import { Avatar } from "../people/Avatar";
 import type { Person } from "../people-state";
 import { preview, talkPath } from "./order";
 import { useTalks } from "./talks";
@@ -59,7 +59,8 @@ export function TalkList({ people }: { people: readonly Person[] }) {
                   current === person.id && "bg-sidebar-row-active",
                 )}
               >
-                <Initial
+                <Avatar
+                  person={person.id}
                   name={name}
                   asleep={!known?.devices.some(({ online }) => online)}
                   className="size-5 shrink-0 rounded-[28%]"

@@ -160,7 +160,8 @@ async fn open_window(app: &AppHandle, program: Found, ask: Option<Ask>) -> Resul
         ask.as_ref()
             .map_or_else(|| program.start(), |ask| ask.tell(&program))
     };
-    if !windows::AVAILABLE {
+    // A terminal may host unrelated tabs. Never take its window.
+    if program.terminal() || !windows::AVAILABLE {
         return start().map(|()| false);
     }
     let id = program.id;

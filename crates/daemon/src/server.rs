@@ -4,7 +4,7 @@ use crate::apps::Apps;
 use crate::chat::{self, Chats};
 use crate::core::{self, Message as CoreMessage, Options};
 use crate::hub::{self, Hub};
-use crate::links::{self, Links, talk};
+use crate::links::{self, Links, pictures, talk};
 use crate::log::{self, note};
 use crate::loops::{self, Loops};
 use crate::peers::{self, Peers};
@@ -818,6 +818,8 @@ async fn answer_slowly(shared: &Arc<Shared>, access: Access, call: Call) -> Resu
             shared.links.refresh_all();
             Ok(Value::Null)
         }
+        Call::SetPicture { picture } => pictures::choose(shared, picture).map(|()| Value::Null),
+        Call::Picture { hash } => Ok(json(&shared.links.picture(&hash))),
         Call::Pause { paused } => shared
             .change_settings(|settings| settings.paused = paused)
             .map(|()| Value::Null),

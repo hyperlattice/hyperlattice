@@ -201,6 +201,7 @@ impl Apps {
             serves: false,
             running: false,
             window: false,
+            terminal: false,
             starts: false,
             threads: false,
         };
@@ -226,6 +227,8 @@ impl Apps {
         if let Some(found) = (self.find)(&app.id) {
             return App {
                 running: running.iter().any(|file| found.owns(file)),
+                name: found.name.into(),
+                terminal: found.terminal(),
                 window: true,
                 starts: found.starts(),
                 threads: found.has_threads(),

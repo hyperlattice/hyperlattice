@@ -246,15 +246,7 @@ impl Store {
     }
 
     pub fn latest(&self) -> Result<u64> {
-        // The counter outlives pruned rows.
-        self.connection
-            .query_row(
-                "SELECT seq FROM sqlite_sequence WHERE name = 'events'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .map(|seq| seq.unwrap_or(0) as u64)
+        latest(&self.connection)
     }
 
     /// The last event dropped to save space. A reader that had not seen it has a gap.
@@ -340,7 +332,6 @@ impl Store {
         thread: &Thread,
         logs: &[(String, u64)],
     ) -> Result<Option<Event>> {
-        let start = self.latest()?;
         let transaction = self.connection.transaction()?;
         for (log, position) in logs {
             transaction.execute(
@@ -349,7 +340,7 @@ impl Store {
                 params![log, *position as i64],
             )?;
         }
-        let event = write_thread(&transaction, thread, start)?;
+        let event = write_thread(&transaction, thread, None)?;
         transaction.commit()?;
         Ok(event)
     }
@@ -360,11 +351,11 @@ impl Store {
         if threads.is_empty() {
             return Ok(());
         }
-        let mut start = self.latest()?;
+        let mut start = None;
         let transaction = self.connection.transaction()?;
         for thread in threads {
             if let Some(event) = write_thread(&transaction, thread, start)? {
-                start = event.seq;
+                start = Some(event.seq);
             }
         }
         transaction.commit()
@@ -688,19 +679,39 @@ impl Store {
         rows.collect()
     }
 
+    // SQLite takes before from the row with the minimum seq for each path.
+    const FIRST_CHANGES: &str = "SELECT path, before, MIN(seq) FROM events
+        WHERE type = 'change' AND worktree = ?1 AND seq > ?2 GROUP BY path";
+
     /// For each file changed after `seq`, the hash of its content before the first change.
     pub fn first_changes(
         &self,
         worktree: WorktreeId,
         seq: u64,
     ) -> Result<HashMap<String, Option<String>>> {
-        // SQLite takes the other columns from the row that has the minimum.
-        let mut statement = self.connection.prepare_cached(
-            "SELECT path, before, MIN(seq) FROM events
-             WHERE type = 'change' AND worktree = ?1 AND seq > ?2 GROUP BY path",
-        )?;
+        let mut statement = self.connection.prepare_cached(Self::FIRST_CHANGES)?;
         let rows = statement.query_map(params![worktree.to_string(), seq as i64], |row| {
             Ok((row.get(0)?, row.get(1)?))
+        })?;
+        rows.collect()
+    }
+
+    pub(crate) fn first_change_contents(
+        &self,
+        worktree: WorktreeId,
+        seq: u64,
+    ) -> Result<HashMap<String, Option<Content>>> {
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT b.opaque, b.data, f.path, b.hash FROM ({}) AS f
+             LEFT JOIN blobs AS b ON b.hash = f.before",
+            Self::FIRST_CHANGES
+        ))?;
+        let rows = statement.query_map(params![worktree.to_string(), seq as i64], |row| {
+            let content = row
+                .get::<_, Option<String>>(3)?
+                .map(|hash| read_content(row, hash))
+                .transpose()?;
+            Ok((row.get(2)?, content))
         })?;
         rows.collect()
     }
@@ -763,6 +774,18 @@ fn json(value: &impl serde::Serialize) -> Result<String> {
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 
+fn latest(connection: &Connection) -> Result<u64> {
+    // The counter outlives pruned rows.
+    connection
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'events'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map(|seq| seq.unwrap_or(0) as u64)
+}
+
 fn read_thread(connection: &Connection, id: &str) -> Result<Option<Thread>> {
     connection
         .prepare_cached("SELECT body FROM threads WHERE id = ?1")?
@@ -775,25 +798,29 @@ fn read_thread(connection: &Connection, id: &str) -> Result<Option<Thread>> {
 fn write_thread(
     transaction: &Transaction<'_>,
     thread: &Thread,
-    start: u64,
+    start: Option<u64>,
 ) -> Result<Option<Event>> {
     let id = thread.id.to_string();
-    let stored = read_thread(transaction, &id)?;
-    if stored.as_ref() == Some(thread) {
-        return Ok(None);
-    }
-    transaction
-        .prepare_cached(
-            "INSERT INTO threads (id, start, body) VALUES (?1, ?2, ?3)
-         ON CONFLICT (id) DO UPDATE SET body = excluded.body",
-        )?
-        .execute(params![id, start as i64, json(thread)?])?;
-    // Activity timestamps move with every log line and do not warrant an event.
-    if stored.is_some_and(|mut old| {
+    if let Some(mut old) = read_thread(transaction, &id)? {
+        if old == *thread {
+            return Ok(None);
+        }
+        transaction
+            .prepare_cached("UPDATE threads SET body = ?2 WHERE id = ?1")?
+            .execute(params![id, json(thread)?])?;
+        // Activity timestamps move with every log line and do not warrant an event.
         old.updated_at = thread.updated_at;
-        old == *thread
-    }) {
-        return Ok(None);
+        if old == *thread {
+            return Ok(None);
+        }
+    } else {
+        let start = match start {
+            Some(seq) => seq,
+            None => latest(transaction)?,
+        };
+        transaction
+            .prepare_cached("INSERT INTO threads (id, start, body) VALUES (?1, ?2, ?3)")?
+            .execute(params![id, start as i64, json(thread)?])?;
     }
     insert(
         transaction,
@@ -963,6 +990,33 @@ mod tests {
             )),
             contents: before.into_iter().chain(after).collect(),
         }
+    }
+
+    #[test]
+    fn first_change_contents_match_hash_lookups_after_cutoff() {
+        let mut store = Store::open(Path::new(":memory:"), u64::MAX).unwrap();
+        let files = [
+            observed("edited", None, Some("base")),
+            observed("edited", Some("base"), Some("middle")),
+            observed("edited", Some("middle"), Some("end")),
+            observed("new", None, Some("created")),
+            observed("binary", Some("binary\0"), None),
+            observed("missing", Some("lost"), None),
+        ];
+        store.observe(TREE, None, &files).unwrap();
+        let lost = Content::new(b"lost").hash;
+        store
+            .connection
+            .execute("DELETE FROM blobs WHERE hash = ?1", [&lost])
+            .unwrap();
+
+        let hashes = store.first_changes(TREE, 1).unwrap();
+        assert_eq!(hashes["missing"], Some(lost));
+        let contents = store.first_change_contents(TREE, 1).unwrap();
+        assert_eq!(contents["edited"], Some(Content::new(b"base")));
+        assert_eq!(contents["new"], None);
+        assert_eq!(contents["binary"], Some(Content::new(b"binary\0")));
+        assert_eq!(contents["missing"], None);
     }
 
     #[test]
@@ -1261,6 +1315,17 @@ mod tests {
             worktrees: vec![],
             updated_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn a_new_thread_starts_after_the_last_pruned_event() {
+        let mut store = Store::open(Path::new(":memory:"), 0).unwrap();
+        let mut thread = example_thread();
+        let first = store.save_thread(&thread).unwrap().unwrap();
+        assert_eq!(store.prune().unwrap(), 1);
+        thread.id = SessionId::from_u128(2);
+        store.save_thread(&thread).unwrap();
+        assert_eq!(store.thread_start(thread.id).unwrap(), Some(first.seq));
     }
 
     #[test]

@@ -10,7 +10,7 @@ import { isContextMenuOpen } from "../../contextMenuFallback";
 import { contextMenuSourceOf, openContextMenuFromKeyboard } from "../../contextMenuSource";
 import { observeResize } from "../../lib/observeResize";
 import { cn } from "../../lib/utils";
-import { Initial } from "../Initial";
+import { Avatar } from "./Avatar";
 import type { Person } from "../people-state";
 import { PersonCard, stateOf } from "./PersonCard";
 import { shortName } from "./sharing";
@@ -83,7 +83,8 @@ export function Tile({
         className="group relative flex min-w-0 cursor-pointer flex-col items-center gap-1 rounded-lg py-1 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
       >
         <span className="relative size-10">
-          <Initial
+          <Avatar
+            person={person.key}
             name={name}
             asleep={!online}
             className={cn(

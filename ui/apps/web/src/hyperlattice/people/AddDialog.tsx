@@ -18,6 +18,8 @@ import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { cn } from "../../lib/utils";
 import { Initial } from "../Initial";
 import { type Access, device, type Invite, type Offer, useAction, useLinks } from "../links";
+import { Avatar } from "./Avatar";
+import { PicturePicker } from "./PicturePicker";
 import {
   AgentChoices,
   AgentTerms,
@@ -43,7 +45,7 @@ export function YourName() {
   };
   return (
     <div className="flex items-center gap-3">
-      <Initial name={name.trim() || "?"} className="size-12 shrink-0 rounded-[28%]" />
+      <Avatar person="you" name={name.trim() || "?"} className="size-16 shrink-0 rounded-[28%]" />
       <div className="min-w-0 flex-1 space-y-1.5">
         <label htmlFor={field} className="font-medium text-sm">
           Your name
@@ -58,6 +60,7 @@ export function YourName() {
           onKeyDown={(event) => event.key === "Enter" && save()}
         />
         <Problem>{problem}</Problem>
+        <PicturePicker />
       </div>
     </div>
   );

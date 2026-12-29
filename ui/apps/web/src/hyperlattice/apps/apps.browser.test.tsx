@@ -224,6 +224,24 @@ it("removes an app after asking, and leaves its page", async () => {
   await expect.element(row(/^Claude/)).not.toBeInTheDocument();
 });
 
+it("offers to start a terminal again without offering to dock it", async () => {
+  resetApps((next) => {
+    next.inside = false;
+    Object.assign(next.apps.mine.find((app) => app.id === "cursor")!, {
+      id: "claude-code",
+      name: "Claude Code",
+      terminal: true,
+    });
+  });
+  await using _ = await render(<App />, { router: "/apps?app=claude-code" });
+  await expect.element(page.getByText("Started Claude Code in a terminal.")).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Open it again" }));
+  await vi.waitFor(() => expect(asked("open_app")).toHaveLength(2));
+  await userEvent.click(page.getByRole("button", { name: "App options" }));
+  await expect.element(item(/^Remove/)).toBeVisible();
+  expect(item("Move out").elements()).toHaveLength(0);
+});
+
 it("says so when an app opened in the browser", async () => {
   resetApps((next) => {
     next.inside = false;

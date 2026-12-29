@@ -31,6 +31,7 @@ export type OthersThread = {
   thread: ThreadId;
   repository: string;
   person: string;
+  personKey?: string;
   device: string;
   title: string;
   agent: string;
@@ -129,6 +130,7 @@ export function othersThreads(world: {
         thread: thread.id,
         ...project,
         person: owner.person.name,
+        personKey: owner.person.key,
         device: owner.device,
         title: thread.title,
         agent: agentOf(thread, world.providers),

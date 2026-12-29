@@ -178,8 +178,53 @@ it("offers adding, pooling and pausing on the empty area, and does what was chos
 
   await userEvent.click(page.getByRole("button", { name: /^You,/ }), { button: "right" });
   await expect.element(item("Resume sharing")).toBeVisible();
-  await userEvent.click(item("Edit your name…"));
-  await expect.element(page.getByRole("dialog", { name: "Edit your name" })).toBeVisible();
+  await userEvent.click(item("Edit your profile…"));
+  await expect.element(page.getByRole("dialog", { name: "Edit your profile" })).toBeVisible();
+});
+
+it("resizes a profile picture, shows it on your tile and restores your initial on removal", async () => {
+  await using _ = await render(<Harness />);
+  const you = page.getByRole("button", { name: /^You,/ });
+  await userEvent.click(you, { button: "right" });
+  await userEvent.click(item("Edit your profile…"));
+  await expect.element(page.getByRole("button", { name: "Add picture" })).toBeEnabled();
+  const input = document.querySelector<HTMLInputElement>('input[aria-label="Profile picture"]')!;
+  const choose = (file: File) => {
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    input.files = transfer.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  choose(new File(["not an image"], "invalid.png", { type: "image/png" }));
+  await expect.element(page.getByText(/Couldn’t read this picture/)).toBeVisible();
+  expect(calls).toEqual([]);
+
+  const canvas = document.createElement("canvas");
+  canvas.width = 500;
+  canvas.height = 300;
+  const png = await new Promise<Blob>((resolve) => canvas.toBlob((blob) => resolve(blob!)));
+  choose(new File([png], "profile.png", { type: "image/png" }));
+  const tile = document.querySelector('[aria-label^="You,"]')!;
+  await vi.waitFor(() => expect(tile.querySelector("img")?.naturalWidth).toBe(192));
+  expect(tile.querySelector("img")?.naturalHeight).toBe(192);
+  expect(calls.filter(({ method }) => method === "picture")).toHaveLength(1);
+  await userEvent.click(page.getByRole("button", { name: "Remove picture" }));
+  await vi.waitFor(() => expect(tile.querySelector("img")).toBeNull());
+  expect(tile.querySelector("text")?.textContent).toBe("R");
+  expect(calls.at(-1)).toEqual({ method: "set_picture", params: { picture: null } });
+});
+
+it("keeps pictures distinct for people with the same name", async () => {
+  reset(({ links, pictures }) => {
+    links.devices[2]!.person.name = "Sam Okafor";
+    links.pictures = { "person-Sam Okafor": "sam" };
+    pictures.set("sam", document.createElement("canvas").toDataURL());
+  });
+  await using _ = await render(<Harness />);
+  await vi.waitFor(() => {
+    expect(sam().elements()).toHaveLength(2);
+    expect(sam().elements().filter((tile) => tile.querySelector("img"))).toHaveLength(1);
+  });
 });
 
 it("disconnects every device of a person", async () => {

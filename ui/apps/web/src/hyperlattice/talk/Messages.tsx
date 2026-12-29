@@ -8,7 +8,7 @@ import { cn } from "../../lib/utils";
 import { readLocalApi } from "../../localApi";
 import { formatShortTimestamp } from "../../timestampFormat";
 import { ReceivedText } from "../handoff/ReceivedText";
-import { Initial } from "../Initial";
+import { Avatar } from "../people/Avatar";
 import { menuHandlers } from "../people/Tile";
 import { dayOf, type Entry } from "./order";
 import type { Message, MessageId } from "./talks";
@@ -156,7 +156,11 @@ function Bubble({
     >
       <div className="w-9 shrink-0">
         {heads ? (
-          <Initial name={name} className="mt-0.5 size-9 rounded-[28%]" />
+          <Avatar
+            person={message.mine ? "you" : names.id}
+            name={name}
+            className="mt-0.5 size-9 rounded-[28%]"
+          />
         ) : (
           <time
             dateTime={message.at}
@@ -232,7 +236,7 @@ function Replies({
   names: Names;
   onClick: () => void;
 }) {
-  const writers = [...new Set(replies.map((reply) => nameOf(reply, names)))];
+  const writers = [...new Set(replies.map((reply) => reply.mine))];
   const unread = replies.filter(({ read }) => !read).length;
   return (
     <button
@@ -241,8 +245,13 @@ function Replies({
       className="my-1 flex cursor-pointer items-center gap-2 rounded-md py-0.5 pe-1.5 text-xs outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
     >
       <span className="flex gap-0.5">
-        {writers.map((name) => (
-          <Initial key={name} name={name} className="size-5 rounded-[28%]" />
+        {writers.map((mine) => (
+          <Avatar
+            key={mine ? "you" : names.id}
+            person={mine ? "you" : names.id}
+            name={mine ? names.you : names.them}
+            className="size-5 rounded-[28%]"
+          />
         ))}
       </span>
       <span className="font-semibold text-warning-foreground">

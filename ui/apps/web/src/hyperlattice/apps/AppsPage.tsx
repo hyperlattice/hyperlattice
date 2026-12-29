@@ -143,7 +143,7 @@ export function Choose({ apps, start }: { apps: Apps; start?: string }) {
       <h2 className="font-medium text-sm">Your apps</h2>
       <Hint>
         {programs.length > 0
-          ? "Choose one to use it inside Hyperlattice, with your own account."
+          ? "Choose an app to open it and keep it in the sidebar."
           : "None of the apps that work here is installed on this computer."}
       </Hint>
       <Rows title="On this computer">{programs.map(row)}</Rows>
@@ -206,9 +206,9 @@ const Row = ({
       <AppIcon app={app} className="size-9 shrink-0 rounded-[28%]" />
       <span className="min-w-0 flex-1">
         <span className="block truncate font-medium text-sm">{app.name}</span>
-        {app.site === null && app.installed ? null : (
+        {app.site === null && app.installed && !app.terminal ? null : (
           <span className="block truncate text-muted-foreground text-xs">
-            {app.site ?? "Not installed"}
+            {app.site ?? (app.installed ? "Opens in a terminal" : "Not installed")}
           </span>
         )}
       </span>
@@ -334,7 +334,7 @@ function Open({ app, page, start, thread }: { app: App; page: Page | undefined }
             <EllipsisIcon />
           </MenuTrigger>
           <MenuPopup align="end">
-            {isWindow ? (
+            {app.terminal ? null : isWindow ? (
               <MenuItem
                 disabled={!isOpen}
                 onClick={() =>
@@ -363,7 +363,7 @@ function Open({ app, page, start, thread }: { app: App; page: Page | undefined }
                 </MenuItem>
               </>
             )}
-            <MenuSeparator />
+            {app.terminal ? null : <MenuSeparator />}
             <MenuItem variant="destructive" onClick={() => setAsked(true)}>
               Remove…
             </MenuItem>
@@ -387,12 +387,14 @@ function Open({ app, page, start, thread }: { app: App; page: Page | undefined }
           ) : state.at === "outside" ? (
             <>
               <Hint>
-                {isWindow
-                  ? `${name} is open in its own window.`
-                  : `${name} is open in your browser.`}
+                {app.terminal
+                  ? `Started ${name} in a terminal.`
+                  : isWindow
+                    ? `${name} is open in its own window.`
+                    : `${name} is open in your browser.`}
               </Hint>
               <Button variant="outline" onClick={again}>
-                {isWindow ? "Show it here" : "Open it again"}
+                {isWindow && !app.terminal ? "Show it here" : "Open it again"}
               </Button>
             </>
           ) : state.at === "opening" ? (

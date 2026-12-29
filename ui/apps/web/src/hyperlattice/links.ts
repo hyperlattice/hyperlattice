@@ -52,6 +52,8 @@ export type Invite = v.InferOutput<typeof invite>;
 const links = v.object({
   /** You and this device, as others see them. */
   person,
+  picture: v.nullish(v.string()),
+  pictures: v.optional(v.record(v.string(), v.string())),
   name: v.string(),
   paused: v.boolean(),
   devices: v.array(linkedDevice),
@@ -81,6 +83,8 @@ type Call =
     }
   | { method: "share_ai"; params: { devices: DeviceId[]; ai: string[] } }
   | { method: "introduce"; params: { name: string } }
+  | { method: "set_picture"; params: { picture: string | null } }
+  | { method: "picture"; params: { hash: string } }
   | { method: "pause"; params: { paused: boolean } };
 
 const ask = (call: Call) => invoke<unknown>("links", { call });
@@ -126,7 +130,10 @@ async function takeLink() {
 async function load() {
   try {
     const [known] = await Promise.all([ask({ method: "links" }), takeLink()]);
-    publish({ links: v.parse(links, known), problem: null });
+    const next = v.parse(links, known);
+    const current = new Set([next.picture, ...Object.values(next.pictures ?? {})]);
+    for (const hash of pictures.keys()) if (!current.has(hash)) pictures.delete(hash);
+    publish({ links: next, problem: null });
   } catch (error) {
     publish({ problem: describe(error) });
   }
@@ -162,6 +169,29 @@ function subscribe(listener: () => void) {
 export const readLinks = () => snapshot.links;
 export const useLinks = () => useSyncExternalStore(subscribe, () => snapshot);
 
+/** The local key is "you". A guest who claims your ID must never get your picture. */
+export const usePictureHash = (key: string | undefined) =>
+  useSyncExternalStore(subscribe, () =>
+    key === "you" ? snapshot.links?.picture : key && snapshot.links?.pictures?.[key],
+  );
+
+/** Tiles, messages and menus share a single read until the picture changes. */
+const pictures = new Map<string, Promise<string | null>>();
+export function readPicture(hash: string) {
+  const known = pictures.get(hash);
+  if (known) return known;
+  const pending = ask({ method: "picture", params: { hash } })
+    .then((url) =>
+      typeof url === "string" && /^data:image\/(?:png|jpeg|webp);base64,/.test(url) ? url : null,
+    )
+    .catch(() => {
+      pictures.delete(hash);
+      return null;
+    });
+  pictures.set(hash, pending);
+  return pending;
+}
+
 const change = async (call: Call) => {
   const reply = await ask(call);
   await load();
@@ -193,6 +223,7 @@ export const device = {
   shareAi: (devices: DeviceId[], ai: string[]) =>
     change({ method: "share_ai", params: { devices, ai } }),
   introduce: (name: string) => change({ method: "introduce", params: { name } }),
+  setPicture: (picture: string | null) => change({ method: "set_picture", params: { picture } }),
   pause: (paused: boolean) => change({ method: "pause", params: { paused } }),
 };
 

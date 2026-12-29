@@ -25,7 +25,7 @@ import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../../components/ui/menu
 import { SidebarInset } from "../../components/ui/sidebar";
 import { ownsTitleBar } from "../../env";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
-import { Initial } from "../Initial";
+import { Avatar } from "../people/Avatar";
 import { device, useAction, useLinks } from "../links";
 import { type Person, usePeople } from "../people-state";
 import { Hint, Problem, TextButton } from "../people/parts";
@@ -89,7 +89,8 @@ export function MessagesPage({ search }: { search: MessagesSearch }) {
                         onClick={() => history.push(talkPath(other.key))}
                         className="flex w-full cursor-pointer items-center gap-3 rounded-lg px-2 py-2 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
                       >
-                        <Initial
+                        <Avatar
+                          person={other.key}
                           name={other.name}
                           asleep={!stateOf(other).online}
                           className="size-9 shrink-0 rounded-[28%]"
@@ -203,7 +204,8 @@ function Conversation({
       }
     >
       <Header>
-        <Initial
+        <Avatar
+          person={names.id}
           name={names.them}
           asleep={status !== null && !status.online}
           className="size-6 shrink-0 rounded-[28%]"
@@ -226,7 +228,7 @@ function Conversation({
           ) : null}
           {messages?.length === 0 ? (
             <div className="px-4 py-6">
-              <Initial name={names.them} className="size-12 rounded-[28%]" />
+              <Avatar person={names.id} name={names.them} className="size-12 rounded-[28%]" />
               <p className="pt-3 font-semibold">{names.them}</p>
               <Hint>
                 This is the start of your messages. They go from your devices to theirs, encrypted

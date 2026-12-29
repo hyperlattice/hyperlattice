@@ -1,4 +1,4 @@
-import { GlobeIcon, PanelsTopLeftIcon } from "lucide-react";
+import { GlobeIcon, PanelsTopLeftIcon, SquareTerminalIcon } from "lucide-react";
 import { useState } from "react";
 import {
   AntigravityIcon,
@@ -9,6 +9,7 @@ import {
   OpenAI,
   TraeIcon,
   VisualStudioCode,
+  VisualStudioCodeInsiders,
   Zed,
 } from "../../components/Icons";
 import gemini from "../../components/mcp/logos/gemini.png";
@@ -21,6 +22,10 @@ const icons: Record<string, Icon> = {
   devin: DevinIcon,
   codex: OpenAI,
   vscode: VisualStudioCode,
+  "vscode-insiders": VisualStudioCodeInsiders,
+  "codex-cli": OpenAI,
+  "cursor-agent": CursorIcon,
+  "kiro-cli": KiroIcon,
   zed: Zed,
   antigravity: AntigravityIcon,
   kiro: KiroIcon,
@@ -31,16 +36,16 @@ export function AppIcon({
   app,
   className,
 }: {
-  app: Pick<App, "name" | "site"> & { id?: string };
+  app: Pick<App, "name" | "site" | "terminal"> & { id?: string };
   className: string;
 }) {
   const [failed, setFailed] = useState(false);
   const logo =
-    app.name === "Gemini"
+    app.name === "Gemini" || app.id === "gemini-cli"
       ? gemini
       : app.name === "ChatGPT"
         ? chatgpt
-        : app.name === "Claude"
+        : app.name === "Claude" || app.id === "claude" || app.id === "claude-code"
           ? claude
           : null;
   if (logo) return <img alt="" src={logo} className={className} />;
@@ -49,6 +54,7 @@ export function AppIcon({
   );
   const Mark = key === undefined ? undefined : icons[key];
   if (Mark) return <Mark aria-hidden className={className} />;
+  if (app.terminal) return <SquareTerminalIcon aria-hidden className={className} />;
   if (!app.site) return <PanelsTopLeftIcon aria-hidden className={className} />;
   if (failed) return <GlobeIcon aria-hidden className={className} />;
   return (
