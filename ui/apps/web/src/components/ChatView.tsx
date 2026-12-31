@@ -176,6 +176,7 @@ import {
   use,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -391,6 +392,8 @@ import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import { resolveScrollToEndClearance } from "./composerFooterLayout";
 import { ChatHeader } from "./chat/ChatHeader";
 import { LiveChat } from "../hyperlattice/LiveChat";
+import { ResourcesButton } from "../hyperlattice/ideas/resources";
+import { PinnedTabHost } from "../hyperlattice/ideas/pinned-tabs";
 import { WatchingBar } from "../hyperlattice/ai/SourcePicker";
 import { blockedBy } from "../hyperlattice/ai/sources";
 import {
@@ -2039,8 +2042,9 @@ export default function ChatView(props: ChatViewProps) {
     entries: timelineEntries,
     renderedRows: serverVisibleTurnItems,
   });
-  const timelineMessages = timelineEntries.flatMap((entry) =>
-    entry.kind === "message" ? [entry.message] : [],
+  const timelineMessages = useMemo(
+    () => timelineEntries.flatMap((entry) => (entry.kind === "message" ? [entry.message] : [])),
+    [timelineEntries],
   );
   const displayedTimelineKey = activeThreadKey ?? routeThreadKey;
   const displayedThreadRef = parseScopedThreadKey(displayedTimelineKey);
@@ -3689,7 +3693,7 @@ export default function ChatView(props: ChatViewProps) {
     scrollToEnd,
     setThreadError,
   });
-  const { onSend, captureDetachedSend } = useComposerSend({
+  const { onSend, captureDetachedSend, instructionPreview } = useComposerSend({
     environmentId,
     workspaceMissing: missingWorkspace !== null,
     routeThreadKey,
@@ -4214,6 +4218,9 @@ export default function ChatView(props: ChatViewProps) {
       {embedded ? null : (
         <DeviceSetupDialogHost threadKey={activeThreadKey} threadRef={activeThreadRef} />
       )}
+      {isServerThread && canOperatePreview && browserAvailable && !embedded ? (
+        <PinnedTabHost threadRef={activeThreadRef} />
+      ) : null}
       {rightPanelControlsAtRoot && !embedded ? panelLayoutControls : null}
       <div
         ref={liveColumn}
@@ -4286,6 +4293,15 @@ export default function ChatView(props: ChatViewProps) {
                   root={liveColumn}
                   status={liveStatus}
                   draft={liveDraft}
+                />
+              ) : null}
+              {isServerThread && activeThreadRef ? (
+                <ResourcesButton
+                  root={liveColumn}
+                  threadRef={activeThreadRef}
+                  key={activeThreadKey}
+                  messages={timelineMessages}
+                  onOpenFile={openFileSurfaceStable}
                 />
               ) : null}
             </ChatHeader>
@@ -4665,6 +4681,7 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                                 activeThreadModelSelection={composerThreadModelSelection}
                                 activeProjectId={activeProject?.id ?? null}
+                                instructionPreview={instructionPreview}
                                 projectName={activeProject?.title}
                                 compactThreadUnavailable={compactThreadUnavailable}
                                 compactDisabled={compactDisabled}

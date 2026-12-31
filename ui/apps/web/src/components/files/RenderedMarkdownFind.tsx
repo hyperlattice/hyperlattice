@@ -5,6 +5,9 @@ import {
 import { useGT } from "gt-react";
 import { ChevronDownIcon, ChevronUpIcon, XIcon } from "lucide-react";
 import {
+  createContext,
+  useContext,
+  useImperativeHandle,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
@@ -12,6 +15,7 @@ import {
   useState,
   type KeyboardEvent,
   type ReactNode,
+  type Ref,
 } from "react";
 
 import { MarkdownFindContext } from "~/components/chat/markdownFindContext";
@@ -172,6 +176,14 @@ function scrollRangeIntoView(range: Range, surface: HTMLElement) {
   }
 }
 
+// A surrounding toolbar can drive the virtualized search without a second Find bar.
+export const RenderedMarkdownFindContext = createContext<{
+  query: string;
+  focus: () => void;
+  stepRef: Ref<(direction: 1 | -1) => void>;
+  onCount: (result: { query: string; index: number; total: number } | null) => void;
+} | null>(null);
+
 /**
  * Find for rendered Markdown. Each searchable row is an element with `data-markdown-find-row`
  * set to its index. Mounted rows are searched in the DOM; `rowText` counts the others.
@@ -196,8 +208,13 @@ export function RenderedMarkdownFind(props: {
   const [surface, setSurface] = useState<HTMLDivElement | null>(null);
   const [find, setFind] = useState({ fileKey, content, open: false, query: "", focusId: 0 });
   const [search, setSearch] = useState(EMPTY_FIND_SEARCH);
+  const toolbar = useContext(RenderedMarkdownFindContext);
+  const externalQuery = toolbar?.query;
   if (find.fileKey !== fileKey) {
     setFind({ fileKey, content, open: false, query: "", focusId: 0 });
+    setSearch(EMPTY_FIND_SEARCH);
+  } else if (externalQuery !== undefined && externalQuery !== find.query) {
+    setFind({ ...find, content, query: externalQuery });
     setSearch(EMPTY_FIND_SEARCH);
   } else if (find.content !== content) {
     // An edit or more streamed text: count again, but keep the reader's place.
@@ -206,13 +223,16 @@ export function RenderedMarkdownFind(props: {
   }
   const { open, query } = find;
   const loading = props.loading === true;
-  const searching = open && query.length > 0 && !loading;
+  const searching = (open || toolbar !== null) && query.length > 0 && !loading;
   const indexes = props.rowText !== undefined;
   const findBarRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const previousFocus = useRef<Element | null>(null);
   // Set by the reader's own searches and steps; text that only changes must not scroll.
   const pendingReveal = useRef(false);
+  useLayoutEffect(() => {
+    if (externalQuery !== undefined) pendingReveal.current = externalQuery.length > 0;
+  }, [externalQuery, fileKey]);
   const controller = useRef<{ sync: () => void; firstInView: () => FindMatch } | null>(null);
   // The list's jump to a row outside the DOM, while it is in progress.
   const jump = useRef<Promise<void> | null>(null);
@@ -442,7 +462,7 @@ export function RenderedMarkdownFind(props: {
     }));
   };
 
-  const openFromShortcut = useEffectEvent(openFind);
+  const openFromShortcut = useEffectEvent(toolbar?.focus ?? openFind);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Registers the find shortcut for this surface while it is mounted.
   useEffect(() => {
     if (!surface) return;
@@ -468,7 +488,7 @@ export function RenderedMarkdownFind(props: {
           const host = surface.closest('[role="dialog"], [data-preview-panel-mode]');
           return (
             host?.contains(focused) === true &&
-            focused?.closest("[data-file-browser-panel]") == null
+            focused?.closest("[data-file-browser-panel], [data-studio-comments]") == null
           );
         },
       },
@@ -497,6 +517,11 @@ export function RenderedMarkdownFind(props: {
     activeIndex += search.active?.occurrence ?? 0;
   }
   const cannotStep = counting || total === 0;
+  useImperativeHandle(toolbar?.stepRef, () => step);
+  const onCount = toolbar?.onCount;
+  useLayoutEffect(() => {
+    onCount?.(searching && !counting ? { query, index: activeIndex, total } : null);
+  }, [onCount, searching, counting, query, activeIndex, total]);
   const label = gt`Find in file`;
 
   return (

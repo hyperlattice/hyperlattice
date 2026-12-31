@@ -96,7 +96,12 @@ import { isHostPath } from "@t3tools/shared/path";
 import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
-import { type DraftId, useComposerDraftStore } from "~/composerDraftStore";
+import {
+  type DraftId,
+  readComposerDraftPrompt,
+  resolveLiveComposerDraftTarget,
+  useComposerDraftStore,
+} from "~/composerDraftStore";
 import { buildFileReviewComment, type ReviewCommentContext } from "~/reviewCommentContext";
 import { assetEnvironment } from "~/state/assets";
 import { useFileDownload } from "./useFileDownload";
@@ -119,9 +124,7 @@ import FileBrowserPanel from "./FileBrowserPanel";
 import { FileExplorerPane } from "./FileExplorerPane";
 import { FileBreadcrumbs } from "./FileBreadcrumbs";
 import { breadcrumbPathOf, retainedBreadcrumbTrail, trailChildOf } from "./filePath";
-import { ChunkedMarkdown } from "./ChunkedMarkdown";
 import { createPositionMemory, PreviewPositionKey, previewPositionKey } from "./previewPosition";
-import { splitMarkdown } from "@t3tools/shared/markdownChunks";
 import {
   type FileCommentAnnotationEntry,
   type FileCommentAnnotationGroup,
@@ -206,6 +209,10 @@ interface FilePreviewPanelProps {
   selectedFilePending: boolean;
   workspaceMutationId: string | null;
 }
+
+const MarkdownStudio = lazy(() =>
+  import("~/hyperlattice/ideas/studio").then((module) => ({ default: module.MarkdownStudio })),
+);
 
 const MermaidFilePreview = lazy(() =>
   import("./MermaidFilePreview").then((module) => ({ default: module.MermaidFilePreview })),
@@ -1442,6 +1449,7 @@ function EditableFileSurface({
 }
 
 function RenderedMarkdownSurface({
+  composerDraftTarget,
   environmentId,
   cwd,
   relativePath,
@@ -1453,7 +1461,6 @@ function RenderedMarkdownSurface({
 }: Omit<
   EditableFileSurfaceProps,
   | "resolvedTheme"
-  | "composerDraftTarget"
   | "revealLine"
   | "revealRequestId"
   | "wordWrap"
@@ -1466,27 +1473,40 @@ function RenderedMarkdownSurface({
 }) {
   const saveTarget = { environmentId, cwd, relativePath };
   useFileSaveSession(saveTarget, onPendingChange);
-  const math = useClientSettings((settings) => settings.mathRenderingEnabled);
-  const onTaskListChange = readOnly
-    ? undefined
-    : ({ markerOffset, checked }: { readonly markerOffset: number; readonly checked: boolean }) => {
-        const currentContents =
-          getOptimisticProjectFileQueryData(environmentId, cwd, relativePath)?.contents ?? contents;
-        const nextContents = setMarkdownTaskChecked(currentContents, markerOffset, checked);
-        if (nextContents === currentContents) return;
-        setProjectFileQueryData(environmentId, cwd, relativePath, nextContents);
-        changeFileSaveSession(saveTarget, nextContents);
-      };
-
+  const save = (next: string) => {
+    if (readOnly) return;
+    setProjectFileQueryData(environmentId, cwd, relativePath, next);
+    changeFileSaveSession(saveTarget, next);
+  };
   return (
-    <ChunkedMarkdown
-      {...splitMarkdown(contents, undefined, { math, mathHtmlBlocks: true })}
-      cwd={cwd}
-      relativePath={relativePath}
-      threadRef={threadRef}
-      workspaceMutationId={workspaceMutationId}
-      onTaskListChange={onTaskListChange}
-    />
+    <Suspense fallback={<FileSurfaceLoading />}>
+      <MarkdownStudio
+        cwd={cwd}
+        relativePath={relativePath}
+        text={contents}
+        threadRef={threadRef}
+        workspaceMutationId={workspaceMutationId}
+        readOnly={readOnly}
+        onChange={save}
+        onTaskListChange={
+          readOnly
+            ? undefined
+            : ({ markerOffset, checked }) => {
+                const current =
+                  getOptimisticProjectFileQueryData(environmentId, cwd, relativePath)?.contents ?? contents;
+                const next = setMarkdownTaskChecked(current, markerOffset, checked);
+                if (next !== current) save(next);
+              }
+        }
+        onAskAgent={(prompt) => {
+          const target = resolveLiveComposerDraftTarget(composerDraftTarget);
+          if (target === null) return;
+          const draft = readComposerDraftPrompt(target);
+          if (draft === null) return;
+          useComposerDraftStore.getState().setPrompt(target, draft ? draft + "\n\n" + prompt : prompt);
+        }}
+      />
+    </Suspense>
   );
 }
 
@@ -2294,6 +2314,7 @@ function FilePreviewPanelContent({
             ) : isMarkdown && renderMarkdown ? (
               <RenderedMarkdownSurface
                 key={relativePath}
+                composerDraftTarget={composerDraftTarget}
                 environmentId={environmentId}
                 cwd={cwd}
                 relativePath={relativePath}

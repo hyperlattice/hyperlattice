@@ -94,6 +94,7 @@ import {
   memo,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -287,6 +288,14 @@ import { chooseAgent } from "../hyperlattice/shell/newThread";
 import { People } from "../hyperlattice/People";
 import { chooseHandOff, handOffMenu } from "../hyperlattice/handoff/menu";
 import { chooseSeenBy, seenByMenu } from "../hyperlattice/people/seen";
+import { projectKey } from "../hyperlattice/ideas/persist";
+import {
+  SidebarIdeas,
+  useRealmProjects,
+  useSidebarIdeaScope,
+} from "../hyperlattice/ideas/SidebarIdeas";
+import { botMenu, chooseBot } from "../hyperlattice/ideas/bots";
+import { chooseIcon, iconMenu } from "../hyperlattice/ideas/thread-icons";
 import { SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
 import { SidebarProjectScopeMenu } from "./sidebar/SidebarProjectScopeMenu";
 import {
@@ -950,8 +959,9 @@ function useSidebarLookups(excludedEnvironmentIds: ReadonlySet<EnvironmentId>) {
   const environmentLabelById = new Map(
     environments.map((environment) => [environment.environmentId, environment.label] as const),
   );
-  const projectByKey = new Map(
-    projects.map((project) => [`${project.environmentId}:${project.id}`, project] as const),
+  const projectByKey = useMemo(
+    () => new Map(projects.map((p) => [`${p.environmentId}:${p.id}`, p] as const)),
+    [projects],
   );
   const projectDisplayNameByKey = new Map(
     projectGroups.flatMap((group) =>
@@ -1035,7 +1045,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const gt = useGT();
   const messages = useMessages();
   const excludedIds = useUiStateStore((store) => store.sidebarExcludedEnvironmentIds);
-  const excludedEnvironmentIds = new Set(excludedIds);
+  const excludedEnvironmentIds = useMemo(() => new Set(excludedIds), [excludedIds]);
   const {
     environments,
     projects,
@@ -1047,6 +1057,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     projectDisplayNameByKey,
     projectIconFallbacksByKey,
   } = useSidebarLookups(excludedEnvironmentIds);
+  const visibleProjects = useMemo(
+    () =>
+      excludedEnvironmentIds.size === 0
+        ? projects
+        : projects.filter((project) => !excludedEnvironmentIds.has(project.environmentId)),
+    [projects, excludedEnvironmentIds],
+  );
+  const { selectedRealmId, realmProjectGroups } = useRealmProjects(projectGroups, projectByKey);
   const delegatedUnderParent = useDelegatedUnderParent();
   const router = useRouter();
   const { isMobile, setOpenMobile } = useSidebarMobile();
@@ -1150,7 +1168,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     routeTarget?.kind === "draft" ? store.getPromotedDraftRedirect(routeTarget.draftId) : null,
   );
   const environmentMachineById = useEnvironmentMachines();
-  const projectGroupsRef = useRef(projectGroups);
+  const projectGroupsRef = useRef<readonly SidebarProjectSnapshot[]>(projectGroups);
   const persistedProjectScopeKeys = useUiStateStore((store) => store.sidebarProjectScopeKeys);
   const setPersistedProjectScopeKeys = useUiStateStore((store) => store.setSidebarProjectScopeKeys);
   const allProjectSnapshotsReady = useAllEnvironmentProjectSnapshotsReady();
@@ -1240,13 +1258,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // A scope whose project is gone reads as all projects once every snapshot has
   // loaded. The stored keys are left alone, so the scope returns with its project.
   // An archived project's scope reads as all projects, matching the menu.
-  const scopeGroups = pickableProjectGroups(projectGroups);
+  const scopeGroups = pickableProjectGroups(realmProjectGroups);
   const {
     projectScopeKeys: chosenProjectScopeKeys,
     projectGroups: chosenProjectGroups,
     scopedProjectKeys: chosenScopeProjectKeys,
   } = resolveSidebarProjectScope({
-    groups: projectGroups,
+    groups: realmProjectGroups,
     keys: persistedProjectScopeKeys,
     settings: projectGroupingSettings,
     canClearMissingScope: allProjectSnapshotsReady && allProjectConfigsReady,
@@ -1256,19 +1274,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const showThreadList = !isSearchingThreads && !showRecentSearches;
   const showsEvery = useShowsEvery();
   const allThreads = useQuietThreadShells(isSearchingThreads);
-  const threads =
-    excludedEnvironmentIds.size === 0
-      ? allThreads
-      : allThreads.filter((thread) => !excludedEnvironmentIds.has(thread.environmentId));
+  const threads = useMemo(
+    () =>
+      excludedEnvironmentIds.size === 0
+        ? allThreads
+        : allThreads.filter((thread) => !excludedEnvironmentIds.has(thread.environmentId)),
+    [allThreads, excludedEnvironmentIds],
+  );
   const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
-  const listedThreads =
-    promotingDraftThreadKeys.length === 0
-      ? threads
-      : threads.map((thread) =>
-          promotingDraftThreadKeys.includes(threadShellKey(thread))
-            ? asLaunchingThread(thread)
-            : thread,
-        );
+  const promotedThreads = useMemo(() => {
+    if (!promotingDraftThreadKeys.length) return threads;
+    const promoting = new Set(promotingDraftThreadKeys);
+    return threads.map((thread) =>
+      promoting.has(threadShellKey(thread)) ? asLaunchingThread(thread) : thread,
+    );
+  }, [threads, promotingDraftThreadKeys]);
   const routeRowThreadKey =
     routeThreadRef === null
       ? null
@@ -1305,7 +1325,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         : undefined,
   });
   const projectScopeKeys = revealWidensScope ? [] : chosenProjectScopeKeys;
-  const projectScopeKey = JSON.stringify([projectScopeKeys, excludedIds]);
+  const projectScopeKey = JSON.stringify([projectScopeKeys, excludedIds, selectedRealmId]);
   const changeEnvironmentFilter = useStableCallback((next: ReadonlySet<EnvironmentId>) => {
     const keys = filterSidebarProjectScopeKeysByEnvironment({
       groups: projectGroups,
@@ -1354,11 +1374,33 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const departRouteThread = (threadKey: string) => setDepartingThreadKey(threadKey);
   const stayOnRouteThread = (threadKey: string) =>
     setDepartingThreadKey((current) => (current === threadKey ? null : current));
-  const showProjectEnvironments = projectGroupsSpanEnvironments(projectGroups);
+  const showProjectEnvironments = projectGroupsSpanEnvironments(realmProjectGroups);
   const rowLayout = resolveSidebarRowLayout(storedRowLayout);
   const scopedProjectGroups = revealWidensScope ? [] : chosenProjectGroups;
-  const scopedProjectRefs = scopedProjectGroups.flatMap((project) => project.memberProjectRefs);
-  const scopedProjectKeys = revealWidensScope ? null : chosenScopeProjectKeys;
+  const hasProjectScope = scopedProjectGroups.length > 0;
+  const { folders, folderKeys, folderThreads, listedGroups, listedThreads, scopedProjectKeys } =
+    useSidebarIdeaScope(
+      hasProjectScope ? scopedProjectGroups : realmProjectGroups,
+      projectByKey,
+      hasProjectScope ? chosenScopeProjectKeys : null,
+      selectedRealmId !== null,
+      promotedThreads,
+    );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- realm and folder changes can hide selected rows without going through the scope menu
+  useLayoutEffect(() => {
+    if (scopedProjectKeys === null) return;
+    const hidden = new Set(useThreadSelectionStore.getState().selectedThreadKeys);
+    if (!hidden.size) return;
+    for (const thread of listedThreads) hidden.delete(threadShellKey(thread));
+    if (hidden.size) removeFromSelection([...hidden]);
+  }, [scopedProjectKeys, listedThreads, removeFromSelection]);
+  const projectIdsByEnvironment = useMemo(
+    () =>
+      scopedProjectKeys === null
+        ? undefined
+        : groupProjectIdsByEnvironment(listedGroups.flatMap((group) => group.memberProjectRefs)),
+    [scopedProjectKeys, listedGroups],
+  );
   const searchEnvironmentLabels =
     environmentLabelById.size > 1
       ? Object.fromEntries(
@@ -1369,9 +1411,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         )
       : undefined;
   const threadSearch = useThreadSearch(connectedEnvironmentIds, threadSearchQuery, {
-    ...(scopedProjectGroups.length === 0
-      ? {}
-      : { projectIdsByEnvironment: groupProjectIdsByEnvironment(scopedProjectRefs) }),
+    ...(projectIdsByEnvironment === undefined ? {} : { projectIdsByEnvironment }),
     ...(searchEnvironmentLabels === undefined
       ? {}
       : { environmentLabels: searchEnvironmentLabels }),
@@ -1402,15 +1442,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const draggedProject =
     draggedProjectKey === null
       ? undefined
-      : projectGroups.find((group) => group.projectKey === draggedProjectKey);
+      : listedGroups.find((group) => group.projectKey === draggedProjectKey);
   const dropProject = useStableCallback((target: SidebarProjectSnapshot) => {
     if (!draggedProject) return;
     useUiStateStore
       .getState()
       .reorderProjects(
         projectGroups,
-        projectGroups.indexOf(draggedProject),
-        projectGroups.indexOf(target),
+        projectGroups.findIndex((group) => group.projectKey === draggedProject.projectKey),
+        projectGroups.findIndex((group) => group.projectKey === target.projectKey),
       );
     setDraggedProjectKey(null);
   });
@@ -1521,10 +1561,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     routeRowThreadKey,
     departingThreadKey,
     folderGroups: boringSidebarEnabled
-      ? scopedProjectGroups.length === 0
-        ? // An archived project keeps a folder for its active threads, below the rest.
-          [...scopeGroups, ...projectGroups.filter((project) => project.archived)]
-        : scopedProjectGroups
+      ? hasProjectScope
+        ? listedGroups
+        : [
+            ...(listedGroups === realmProjectGroups ? scopeGroups : pickableProjectGroups(listedGroups)),
+            ...listedGroups.filter((group) => group.archived),
+          ]
       : null,
     keepEmptyFolders: (group) =>
       scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
@@ -2292,7 +2334,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const sectionByThreadKeyRef = useRef(sectionByThreadKey);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes committed list data to refs read by stable drag and sweep callbacks
   useLayoutEffect(() => {
-    projectGroupsRef.current = projectGroups;
+    projectGroupsRef.current = listedGroups;
     orderedThreadKeysRef.current = reachableThreadKeys;
     threadByKeyRef.current = reachableByKey;
     settledThreadKeysRef.current = settledThreadKeys;
@@ -3507,6 +3549,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 },
                 messages,
               ),
+              ...iconMenu<ThreadActionMenuId>(threadRef),
+              ...botMenu<ThreadActionMenuId>(threadRef),
               ...handOffMenu<ThreadActionMenuId>(threadRef),
               ...seenByMenu<ThreadActionMenuId>(threadRef),
             ],
@@ -3516,6 +3560,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           ),
         );
         if (clicked._tag === "Failure" || clicked.value === null) return;
+        if (chooseIcon(clicked.value, threadRef)) return;
+        if (chooseBot(clicked.value, threadRef)) return;
         if (chooseHandOff(clicked.value, threadRef)) return;
         const seen = chooseSeenBy(clicked.value);
         if (seen) return void (await settlePromise(() => seen));
@@ -3847,6 +3893,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               onOpenThread={(thread) => void navigateToThread(thread)}
               active={viewed?.environmentId ?? null}
             />
+            <SidebarIdeas
+              projects={visibleProjects}
+              environmentLabels={environmentLabelById}
+              folders={folders}
+              folderKeys={folderKeys}
+              folderThreads={folderThreads}
+              threads={listedThreads}
+              {...(viewed?.projectId && !excludedEnvironmentIds.has(viewed.environmentId)
+                ? { currentProjectKey: projectKey(viewed.environmentId, viewed.projectId) }
+                : {})}
+              onOpenThread={(thread) => void navigateToThread(thread)}
+            />
             <SidebarGroup
               className="z-[1]"
               onBlur={(event) => {
@@ -4076,6 +4134,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           {showEmptyState &&
           (showsEvery ||
             projects.length === 0 ||
+            scopedProjectKeys?.size === 0 ||
             scopedProjectGroups.length > 0 ||
             hasEnvironmentFilter) ? (
             <div className="flex flex-col items-center gap-2 px-2 py-6 text-center text-xs text-muted-foreground/60">
@@ -4093,6 +4152,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                     <T>Add project</T>
                   </button>
                 </>
+              ) : scopedProjectKeys?.size === 0 && realmProjectGroups.length === 0 ? (
+                <T>No projects in this realm match the selected environments</T>
+              ) : scopedProjectKeys?.size === 0 ? (
+                <T>Expand a folder to see its threads</T>
               ) : scopedProjectGroups.length > 0 ? (
                 <>
                   <span>
@@ -4400,7 +4463,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             }}
                             newThreadDestinations={() =>
                               threadGroupDestinations({
-                                members: threads.filter(
+                                members: listedThreads.filter(
                                   (t) => t.group?.id === outline.group.id && t.archivedAt === null,
                                 ),
                                 projectLabel: (projectRef) => {

@@ -358,6 +358,10 @@ import {
   isPendingKey,
   usePendingKeys,
 } from "./pendingKeys";
+import {
+  InstructionsPreview,
+  type InstructionPreviewProps,
+} from "../../hyperlattice/ideas/instructions/InstructionsPreview";
 import { PastedSecretChips } from "./PastedSecretChips";
 import { AddSecretDialog } from "./AddSecretDialog";
 import { useAtomValue } from "@effect/atom-react";
@@ -579,6 +583,7 @@ export interface ChatComposerProps {
   activeThreadModelSelection: ModelSelection | null | undefined;
   reportedModelSelection?: ModelSelection | null;
   activeProjectId: ProjectId | null;
+  instructionPreview?: InstructionPreviewProps | null;
   projectName?: string | undefined;
 
   compactThreadUnavailable: boolean;
@@ -789,6 +794,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activeThreadModelSelection,
     reportedModelSelection,
     activeProjectId,
+    instructionPreview,
     projectName,
     compactThreadUnavailable,
     compactDisabled,
@@ -5287,6 +5293,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     environmentId={environmentId}
                     onOpen={onFileOpen}
                     onRemove={onRemoveEditingQueuedAttachment}
+                  />
+                )}
+                {instructionPreview && !hiddenThread && !isComposerCollapsedMobile && (
+                  <InstructionsPreview
+                    key={`${composerDraftTargetKey}:${instructionPreview.projectKey}`}
+                    {...instructionPreview}
                   />
                 )}
                 {composerAttachmentMediaRow}

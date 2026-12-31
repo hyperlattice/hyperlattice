@@ -26,6 +26,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import { getTerminalLabel } from "@t3tools/shared/terminalLabelsCopy";
+import { PinnedTabsMenu, pinTabMenuItemFor, togglePin } from "~/hyperlattice/ideas/pinned-tabs";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import {
   closestCenter,
@@ -262,6 +263,7 @@ type TabContextMenuAction =
   | "rename"
   | "copy-path"
   | "duplicate"
+  | "hyperlattice-pin-tab"
   | "toggle-mute"
   | "close"
   | "close-selected"
@@ -1543,6 +1545,12 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
         label: gt`Duplicate`,
         disabled: !props.browserAvailable || !menuPreviewTabId || !props.onDuplicateBrowser,
       });
+      const menuPreview = menuPreviewTabId ? props.previewSessions[menuPreviewTabId] : undefined;
+      const menuUrl =
+        menuPreview && menuPreview.navStatus._tag !== "Idle" ? menuPreview.navStatus.url : null;
+      if (menuUrl && props.selectionScope) {
+        items.push(pinTabMenuItemFor(props.selectionScope, menuUrl));
+      }
       items.push({
         id: "toggle-mute",
         ...tabMuteMenuItem(
@@ -1602,6 +1610,18 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
       case "duplicate":
         props.onDuplicateBrowser?.(surface);
         break;
+      case "hyperlattice-pin-tab": {
+        const session = menuPreviewTabId ? props.previewSessions[menuPreviewTabId] : undefined;
+        const url = session && session.navStatus._tag !== "Idle" ? session.navStatus.url : null;
+        if (url && props.selectionScope) {
+          togglePin(
+            props.selectionScope,
+            url,
+            session && session.navStatus._tag !== "Idle" ? session.navStatus.title : undefined,
+          );
+        }
+        break;
+      }
       case "toggle-mute": {
         const runtimeTabId =
           menuPreviewTabId && menuOverlay
@@ -1974,6 +1994,13 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
             </div>
           ) : null}
         </div>
+        {props.open !== false && props.selectionScope ? (
+          <PinnedTabsMenu
+            key={props.selectionScope}
+            threadKey={props.selectionScope}
+            browserAvailable={props.browserAvailable}
+          />
+        ) : null}
         {props.layoutControls}
         {ownsDesktopTitleBar && !props.layoutControls ? (
           <span aria-hidden className="hidden w-24 shrink-0 wco:block" />
