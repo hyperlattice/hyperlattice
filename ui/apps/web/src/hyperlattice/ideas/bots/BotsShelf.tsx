@@ -315,7 +315,7 @@ function revealTile(target: Element) {
   target.closest("[data-bot-tile]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
-function BotStrip({ children, className }: { children: ReactNode; className?: string }) {
+function BotStrip({ children, className }: { children: ReactNode; className: string | undefined }) {
   const shelf = useRef<HTMLElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
   const row = useRef<HTMLDivElement>(null);
