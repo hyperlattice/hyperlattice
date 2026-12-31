@@ -11,7 +11,7 @@ export type Resource = {
 };
 
 const URL_PATTERN = /https?:\/\/[^\s<>"'`]+/gi;
-const FILE_URL_PATTERN = /file:\/\/[^\s<>"'`]+/gi;
+const FILE_URL_PATTERN = /\bfile:[\\/][^\s<>"'`]+/gi;
 const MARKDOWN_LINK_PATTERN = /\[[^\]]*]\(\s*<?([^>\s)]+)>?(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/g;
 const WINDOWS_PATH_PATTERN = /[A-Za-z]:[\\/][^\s<>"'`]+/gi;
 const UNIX_PATH_PATTERN =
@@ -90,7 +90,7 @@ export function classifyResource(raw: string): Resource | null {
     if (url) return { kind: "url", value: url };
   } else if (/^file:/i.test(value)) {
     const fileUrl = asFileUrl(trimMatch(value));
-    if (fileUrl) return { kind: "file", value: fileUrl };
+    return fileUrl ? { kind: "file", value: fileUrl } : null;
   }
   if (looksLikeFile(value)) return { kind: "file", value };
   return null;
@@ -126,6 +126,7 @@ export function resourceLabel(resource: Resource): string {
 
 function resourcesIn(text: string): Resource[] {
   const occupied: Array<{ start: number; end: number; resource: Resource }> = [];
+  const rejectedFileUrls: Array<{ start: number; end: number }> = [];
   const take = (start: number, end: number, resource: Resource | null) => {
     if (!resource) return;
     if (occupied.some((span) => start < span.end && end > span.start)) return;
@@ -140,7 +141,9 @@ function resourcesIn(text: string): Resource[] {
   for (const match of text.matchAll(FILE_URL_PATTERN)) {
     const raw = match[0];
     const value = asFileUrl(trimMatch(raw));
-    take(match.index, match.index + raw.length, value ? { kind: "file", value } : null);
+    if (value) take(match.index, match.index + raw.length, { kind: "file", value });
+    // Do not turn part of a rejected URI into a different relative/local filename.
+    else rejectedFileUrls.push({ start: match.index, end: match.index + raw.length });
   }
   for (const match of text.matchAll(MARKDOWN_LINK_PATTERN)) {
     const dest = match[1];
@@ -156,7 +159,7 @@ function resourcesIn(text: string): Resource[] {
   };
 
   const pathHits: Array<{ start: number; raw: string }> = [];
-  let remaining = mask(text, occupied);
+  let remaining = mask(text, [...occupied, ...rejectedFileUrls]);
   for (const pattern of [WINDOWS_PATH_PATTERN, UNIX_PATH_PATTERN, RELATIVE_PATH_PATTERN]) {
     for (const match of remaining.matchAll(pattern)) {
       pathHits.push({ start: match.index, raw: match[0] });
@@ -164,7 +167,7 @@ function resourcesIn(text: string): Resource[] {
   }
   pathHits.sort((a, b) => a.start - b.start);
   for (const hit of pathHits) takeFile(hit.start, hit.raw);
-  remaining = mask(text, occupied);
+  remaining = mask(text, [...occupied, ...rejectedFileUrls]);
   for (const match of remaining.matchAll(BARE_FILE_PATTERN)) takeFile(match.index, match[0]);
 
   return occupied.sort((a, b) => a.start - b.start).map((span) => span.resource);
@@ -194,9 +197,11 @@ function asFileUrl(raw: string): string | null {
   if (!raw.toLowerCase().startsWith("file:")) return null;
   try {
     const url = new URL(raw);
-    if (url.protocol !== "file:") return null;
+    // A share URI names another host; its path alone would point at the wrong local file.
+    // URL normalizes `localhost` to the empty authority. Do not open network paths here.
+    if (url.protocol !== "file:" || url.hostname !== "") return null;
     const path = decodeURIComponent(url.pathname);
-    if (path.length === 0) return null;
+    if (path.length === 0 || /^[\\/]{2}/.test(path)) return null;
     return path.replace(/^\/([A-Za-z]:)/, "$1");
   } catch {
     return null;

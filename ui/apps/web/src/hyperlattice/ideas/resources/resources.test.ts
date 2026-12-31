@@ -74,6 +74,32 @@ describe("extractResources", () => {
     ]);
   });
 
+  it("does not invent a local filename from a nonlocal or invalid file URI", () => {
+    expect(
+      extractResources([
+        "Read file://example.invalid/shared/report.pdf and notes.md.",
+        "Or [bad URI](file:///tmp/bad%FF.pdf) and /tmp/report.txt.",
+        "file:////example.invalid/share/report.pdf file:///%2Fexample.invalid/share/report.pdf",
+        "file:/tmp/bad%FF.pdf file:///%5Cexample.invalid/share/report.pdf",
+        String.raw`file:\\example.invalid\share\report.pdf file:/\example.invalid/share/report.pdf`,
+      ]),
+    ).toEqual([
+      { kind: "file", value: "notes.md" },
+      { kind: "file", value: "/tmp/report.txt" },
+    ]);
+  });
+
+  it("preserves correctly decoded local file URI paths", () => {
+    expect(
+      extractResources([
+        "file://localhost/tmp/hello%20world.md file:///C:/work/report.pdf",
+      ]),
+    ).toEqual([
+      { kind: "file", value: "/tmp/hello world.md" },
+      { kind: "file", value: "C:/work/report.pdf" },
+    ]);
+  });
+
   it("ignores incomplete schemes and empty text", () => {
     expect(extractResources(["https://", "no links here", ""])).toEqual([]);
   });
@@ -87,6 +113,15 @@ describe("classifyResource", () => {
     });
     expect(classifyResource("src/lib.ts")).toEqual({ kind: "file", value: "src/lib.ts" });
     expect(classifyResource("https://")).toBeNull();
+    expect(classifyResource("file://example.invalid/shared/report.pdf")).toBeNull();
+    expect(classifyResource("file:/tmp/bad%FF.pdf")).toBeNull();
+    expect(classifyResource("file:////example.invalid/share/report.pdf")).toBeNull();
+    expect(classifyResource("file:///%2Fexample.invalid/share/report.pdf")).toBeNull();
+    expect(classifyResource(String.raw`file:\\example.invalid\share\report.pdf`)).toBeNull();
+    expect(classifyResource("file://localhost/tmp/hello%20world.md")).toEqual({
+      kind: "file",
+      value: "/tmp/hello world.md",
+    });
     expect(classifyResource("javascript:alert(1)")).toBeNull();
     expect(classifyResource("")).toBeNull();
   });
