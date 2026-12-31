@@ -65,6 +65,8 @@ import { buildPhysicalToLogicalProjectKeyMap } from "../sidebarProjectGrouping";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import { chooseHandOff, handOffMenu } from "../hyperlattice/handoff/menu";
 import { chooseSeenBy, seenByMenu } from "../hyperlattice/people/seen";
+import { botMenu, chooseBot } from "../hyperlattice/ideas/bots";
+import { chooseIcon, iconMenu } from "../hyperlattice/ideas/thread-icons";
 import { useCopyToClipboard } from "./useCopyToClipboard";
 import { useNewThreadHandler } from "./useHandleNewThread";
 import { useClientSettings } from "./useSettings";
@@ -184,6 +186,8 @@ export function useThreadActionMenu(input: {
     const run = async (action: ThreadActionMenuId) => {
       const api = readLocalApi();
       if (!api) return;
+      if (chooseIcon(action, threadRef)) return;
+      if (chooseBot(action, threadRef)) return;
       if (chooseHandOff(action, threadRef)) return;
       const seen = chooseSeenBy(action);
       if (seen) return void (await settlePromise(() => seen));
@@ -445,7 +449,16 @@ export function useThreadActionMenu(input: {
       }
     };
     const handOff = handOffMenu<ThreadActionMenuId>(threadRef);
-    return { items: [...items, ...handOff, ...seenByMenu<ThreadActionMenuId>(threadRef)], run };
+    return {
+      items: [
+        ...items,
+        ...iconMenu<ThreadActionMenuId>(threadRef),
+        ...botMenu<ThreadActionMenuId>(threadRef),
+        ...handOff,
+        ...seenByMenu<ThreadActionMenuId>(threadRef),
+      ],
+      run,
+    };
   };
 
   const openMenu = (position: { x: number; y: number }, source?: ContextMenuSource) => {

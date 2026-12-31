@@ -1,4 +1,6 @@
 import { formatModelSlugName } from "@t3tools/shared/model";
+import { ThreadIcon } from "../../hyperlattice/ideas/thread-icons";
+import { ThreadProgress } from "../../hyperlattice/ideas/progress";
 import { useSharedThreadPullRequestBadge } from "~/state/pullRequests";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { asLaunchingThread } from "@t3tools/client-runtime/state/thread-inbox";
@@ -1510,6 +1512,18 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   ) : null;
   const showPin =
     props.isPinned && (!sortable?.isDragging || (props.dragOverPinned && props.dropVerb === null));
+  const threadIndicators = (
+    <>
+      {props.isPinned ? (
+        <ThreadIcon
+          environmentId={thread.environmentId}
+          threadId={thread.id}
+          className="size-3.5 shrink-0 text-muted-foreground"
+        />
+      ) : null}
+      <ThreadProgress thread={thread} />
+    </>
+  );
   const pinIndicator = showPin ? (
     props.pinningSupported && canOperateThread && !sortable?.isDragging ? (
       <SharedTooltipTrigger
@@ -2009,6 +2023,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             ) : multiline ? (
               titleLineItems
             ) : null}
+            {threadIndicators}
             {pinIndicator}
             {hostPressureIcon}
             {multiline || !shows("terminals") ? null : terminalStatusIcon}
@@ -2233,6 +2248,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               {renderLine("top", topTokens.slice(0, leadingTopTokens))}
               {/* Left of the status slot, the pin would slide when hover swaps the
                   label for the wider row controls. */}
+              {threadIndicators}
               {pinIndicator}
               {hostPressureIcon}
               {renderLine("top", topTokens.slice(leadingTopTokens))}

@@ -40,6 +40,7 @@ import { TypographySection } from "./TypographySettings";
 import { ThreadDetailsItemsRow } from "./ThreadDetailsItemsRow";
 import { SidebarRowLayoutRow } from "./SidebarRowLayoutRow";
 import { BackgroundSettings } from "../../hyperlattice/background/BackgroundSettings";
+import { ProgressDisplayRow } from "../../hyperlattice/ideas/progress/ProgressDisplayRow";
 
 const ENVIRONMENT_IDENTIFICATION_LABELS: Record<EnvironmentIdentificationMode, string> = {
   artwork: msg("Artwork"),
@@ -369,6 +370,7 @@ export function AppearanceSettingsPanel() {
         />
         <ThreadDetailsItemsRow />
         <SidebarRowLayoutRow />
+        <ProgressDisplayRow />
         <SettingsRow
           {...searchableSetting("effort-display")}
           description={gt`Show reasoning effort in the composer as its name, such as High, or as bars.`}

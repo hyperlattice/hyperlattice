@@ -78,6 +78,11 @@ import {
 } from "@t3tools/shared/composerContextClipboard";
 import { newMessageId, newThreadId } from "~/lib/utils";
 import { planAdvanceToNextThread } from "../../advanceToNextThread";
+import {
+  snapshotInstructions,
+  useDraftInstructions,
+} from "../../hyperlattice/ideas/instructions/InstructionsPreview";
+import { projectKey } from "../../hyperlattice/ideas/persist";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { readPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
 import { buildThreadRouteParams } from "../../threadRoutes";
@@ -418,6 +423,22 @@ export function useComposerSend(input: ComposerSendInput) {
     persistThreadSettingsForNextTurn,
     linkCheckoutPullRequest,
   } = input;
+
+  // Setup can accept follow-ups before messages load. Imported sessions can start
+  // with a provider thread and no local history at all.
+  const isFirstMessage =
+    isLocalDraftThread ||
+    (activeThread !== undefined &&
+      !sendQueuesBehindSetup &&
+      activeMessageCount === 0 &&
+      activeThread.latestUserMessageAt === null &&
+      activeThread.latestRun === null &&
+      activeThread.activeProviderThreadId === null);
+  const instructionPreview = useDraftInstructions(
+    draftId ? `draft:${draftId}` : routeThreadKey,
+    activeProject ? projectKey(activeProject.environmentId, activeProject.id) : null,
+    isFirstMessage,
+  );
   const linkedEnvironments = useLinkedEnvironments(environmentId);
   const handleNewThread = useNewThreadHandler();
   const navigate = useNavigate();
@@ -1084,6 +1105,7 @@ export function useComposerSend(input: ComposerSendInput) {
       environmentContexts: composerEnvironmentContextsSnapshot,
       messageText: messageTextForSend,
     } = sendSnapshot;
+    const instructions = snapshotInstructions(instructionPreview);
     let projectIsGitRepo = knownIsGitRepo;
     if (
       knownIsGitRepo === undefined &&
@@ -1110,6 +1132,7 @@ export function useComposerSend(input: ComposerSendInput) {
         projectIsGitRepo = false;
       }
       if (
+        instructions.changed() ||
         composerDraftContentChanged(
           draftBeforeStatus,
           useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
@@ -1187,6 +1210,7 @@ export function useComposerSend(input: ComposerSendInput) {
         return;
       }
       if (
+        instructions.changed() ||
         composerDraftContentChanged(
           draftBeforeApproval,
           useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
@@ -1220,12 +1244,14 @@ export function useComposerSend(input: ComposerSendInput) {
     );
     const messageIdForSend = newMessageId();
     const messageCreatedAt = new Date().toISOString();
+    const instructedText =
+      instructions.prefix + (messageTextForSend || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT);
     const outgoingMessageText = formatOutgoingPrompt({
       provider: ctxSelectedProvider,
       model: ctxSelectedModel,
       models: ctxSelectedProviderModels,
       effort: ctxSelectedPromptEffort,
-      text: messageTextForSend || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+      text: instructedText,
     });
     if (
       isCurrentRouteThread() &&
@@ -1242,7 +1268,7 @@ export function useComposerSend(input: ComposerSendInput) {
       {
         selections: multipleModelSelections ?? [],
         providerInstanceEntries,
-        messageText: messageTextForSend,
+        messageText: instructedText,
       },
       m,
     )) {
@@ -1262,6 +1288,7 @@ export function useComposerSend(input: ComposerSendInput) {
       .getState()
       .getComposerDraft(composerDraftTarget);
     const draftChangedDuringPreparation = () => {
+      if (instructions.changed()) return true;
       if (isCurrentRouteThread() && composerRef.current?.hasPendingAttachments() === true)
         return true;
       const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
@@ -1463,6 +1490,7 @@ export function useComposerSend(input: ComposerSendInput) {
         ));
       const draftChanged =
         changedBeforeDecline ||
+        instructions.changed() ||
         draftChangedSinceSend() ||
         useComposerDraftStore.getState().getComposerDraft(composerDraftTarget) !==
           draftBeforeDecline;
@@ -1526,6 +1554,7 @@ export function useComposerSend(input: ComposerSendInput) {
     });
     if (multipleModelSelections !== null) {
       await sendToMultipleModels({
+        instructions,
         threadId: threadIdForSend,
         project: activeProject,
         branch: activeThreadBranch!,
@@ -1594,6 +1623,7 @@ export function useComposerSend(input: ComposerSendInput) {
     // Keep new-thread flows from reusing this draft while attachments and worktree setup settle.
     if (sentDraftThreadRef) markPromotedDraftThreadByRef(sentDraftThreadRef);
     const messageSent = Promise.withResolvers<void>();
+    instructions.clear();
     clearComposerDraftContent(composerDraftTarget, { keepSavedUntil: messageSent.promise });
     writeToEditor("");
 
@@ -1963,6 +1993,7 @@ export function useComposerSend(input: ComposerSendInput) {
         );
       } else {
         const retryComposerImages = restoreComposerDraft(composerDraftTarget, sendSnapshot);
+        instructions.restore();
         const cursor = collapseExpandedComposerCursor(
           sendSnapshot.draftText,
           sendSnapshot.draftText.length,
@@ -2069,5 +2100,5 @@ export function useComposerSend(input: ComposerSendInput) {
   // No load-balancing refresh: it bails once the draft is no longer displayed, which is the
   // only time a detached send runs, so the draft keeps the environment it was dictated for.
   const captureDetachedSend = useStableCallback(() => onSend);
-  return { onSend: onSendWithRouting, captureDetachedSend };
+  return { onSend: onSendWithRouting, captureDetachedSend, instructionPreview };
 }

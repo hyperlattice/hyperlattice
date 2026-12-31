@@ -36,6 +36,8 @@ import { readThreadShells, waitForProjectRemoval } from "../../state/entities";
 import { refreshProjectFaviconUrl } from "../../state/assets";
 import { projectEnvironment } from "../../state/projects";
 import { ProjectFavicon } from "../ProjectFavicon";
+import { InstructionsField } from "../../hyperlattice/ideas/instructions";
+import { projectKey as instructionsProjectKey } from "../../hyperlattice/ideas/persist";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -620,6 +622,21 @@ function ProjectDetail({
               />
             }
           />
+          {group.memberProjects.map((member) => {
+            const key = instructionsProjectKey(member.environmentId, member.id);
+            return (
+              <div key={key} className="px-3 py-2 sm:px-4">
+                <InstructionsField
+                  projectKey={key}
+                  checkout={
+                    group.memberProjects.length > 1
+                      ? `${member.environmentLabel ?? member.environmentId} · ${member.workspaceRoot}`
+                      : null
+                  }
+                />
+              </div>
+            );
+          })}
           <SettingsRow
             title={gt`Project icon`}
             description={
