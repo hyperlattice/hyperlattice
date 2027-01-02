@@ -48,13 +48,25 @@ export function anchorAt(text: string, start: number, end: number): PassageAncho
     if (match.index === start) continue;
     const score = contextScore(text, match.index, match.index + match[0].length, before, after);
     competingScore = Math.max(competingScore, score);
+    // No remaining occurrence can improve a perfect context match.
+    if (competingScore === before.length + after.length) break;
   }
   return { start, quote, before, after, competingScore, version: version(text) };
 }
 
-export function matches(text: string, quote: string) {
-  const pattern = quote.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
-  return text.matchAll(new RegExp(pattern, "g"));
+// Passage identity needs every possible occurrence, including overlapping copies.
+// Unlike ordinary document search, skipping an overlap can make a repeated
+// selection appear unique and attach a comment to the wrong occurrence.
+export function* matches(text: string, quote: string) {
+  const needle = quote.trim();
+  if (!needle) return;
+  const pattern = new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+"), "g");
+  let match = pattern.exec(text);
+  while (match) {
+    yield match;
+    pattern.lastIndex = match.index + 1;
+    match = pattern.exec(text);
+  }
 }
 
 export function locatePassage(text: string, passage: string, anchor?: PassageAnchor | null) {
@@ -62,6 +74,8 @@ export function locatePassage(text: string, passage: string, anchor?: PassageAnc
   if (anchor && text.startsWith(anchor.quote, anchor.start) && version(text) === anchor.version) {
     return { start: anchor.start, end: anchor.start + anchor.quote.length };
   }
+  const competingScore = Math.max(0, anchor?.competingScore ?? 0);
+  if (anchor && competingScore >= anchor.before.length + anchor.after.length) return null;
   let best: { start: number; end: number } | null = null;
   let score = -1;
   for (const match of matches(text, anchor?.quote ?? passage)) {
@@ -74,7 +88,7 @@ export function locatePassage(text: string, passage: string, anchor?: PassageAnc
     }
     const evidence = contextScore(text, start, end, anchor.before, anchor.after);
     // A surviving copy elsewhere must have corroborating context after an edit.
-    if (evidence <= anchor.competingScore) continue;
+    if (evidence <= competingScore) continue;
     if (evidence === score) best = null;
     if (evidence > score) {
       score = evidence;
@@ -92,6 +106,7 @@ export function previewSpan(source: string, passage: string, ordinal: number, co
     let seen = 0;
     for (const match of matches(text, passage)) {
       if (seen++ === ordinal) selected = { start: match.index, end: match.index + match[0].length };
+      if (seen > count) return;
     }
     return seen === count ? selected : undefined;
   };
