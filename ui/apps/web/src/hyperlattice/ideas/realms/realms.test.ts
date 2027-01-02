@@ -71,6 +71,98 @@ describe("realms store", () => {
     expect(realms.realmOf(work)).toBeNull();
   });
 
+  it("preserves changes persisted by another window before its storage event", async () => {
+    const first = await load();
+    const unsubscribe = first.subscribe(() => {});
+    try {
+      first.assignProject(work, "work");
+      const second = await load();
+      second.assignProject(home, "personal");
+      second.createRealm("Client");
+      first.setSelectedRealm("work");
+      expect(first.realmOf(work)?.id).toBe("work");
+      expect(first.realmOf(home)?.id).toBe("personal");
+      expect(first.listRealms().some(({ id }) => id === "client")).toBe(true);
+      expect(first.selectedRealm()?.id).toBe("work");
+
+      // The later intentional change to the same project wins, without
+      // discarding the independently persisted project or selected realm.
+      second.assignProject(work, "open-source");
+      const reloaded = await load();
+      expect(reloaded.realmOf(work)?.id).toBe("open-source");
+      expect(reloaded.realmOf(home)?.id).toBe("personal");
+      expect(reloaded.selectedRealm()?.id).toBe("work");
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("does not undo a stale assignment over another window's changes", async () => {
+    const first = await load();
+    const unsubscribe = first.subscribe(() => {});
+    try {
+      const assignment = first.assignProjects([work], "work")!;
+      const second = await load();
+      second.assignProject(home, "personal");
+      first.undoAssignment(assignment);
+      const reloaded = await load();
+      expect(reloaded.realmOf(work)?.id).toBe("work");
+      expect(reloaded.realmOf(home)?.id).toBe("personal");
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("still permits undo when the persisted snapshot has not changed", async () => {
+    const realms = await load();
+    const assignment = realms.assignProjects([work], "work")!;
+    const snapshot = realms.getSnapshot();
+    expect(realms.getSnapshot()).toBe(snapshot);
+    realms.undoAssignment(assignment);
+    expect(realms.realmOf(work)).toBeNull();
+  });
+
+  it("refreshes after subscribing when changes happened while unsubscribed", async () => {
+    const first = await load();
+    expect(first.realmOf(work)).toBeNull();
+    const second = await load();
+    second.assignProject(work, "work");
+    const unsubscribe = first.subscribe(() => {});
+    try {
+      expect(first.realmOf(work)?.id).toBe("work");
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("keeps an in-memory choice if storage is full and preserves an unreadable store", async () => {
+    const realms = await load();
+    realms.assignProject(work, "work");
+    const persisted = kept.get(KEY);
+    const failedWrite = vi.spyOn(storage, "setItem").mockImplementationOnce(() => {
+      throw new Error("quota");
+    });
+    try {
+      realms.setSelectedRealm("work");
+      expect(realms.selectedRealm()?.id).toBe("work");
+      expect(kept.get(KEY)).toBe(persisted);
+    } finally {
+      failedWrite.mockRestore();
+    }
+
+    const failedRead = vi.spyOn(storage, "getItem").mockImplementationOnce(() => {
+      throw new Error("unavailable");
+    });
+    try {
+      realms.assignProject(home, "personal");
+      expect(kept.get(KEY)).toBe(persisted);
+    } finally {
+      failedRead.mockRestore();
+    }
+    expect(realms.realmOf(work)?.id).toBe("work");
+    expect(realms.realmOf(home)).toBeNull();
+  });
+
   it("shows every project while all projects is selected", async () => {
     const realms = await load();
     realms.assignProject(work, "work");
