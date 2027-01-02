@@ -1,5 +1,3 @@
-import { readJson, writeJson } from "../persist";
-
 export const REALMS_KEY = "hyperlattice:realms:v1";
 
 export type Realm = { id: string; name: string };
@@ -70,28 +68,70 @@ export function parseRealms(value: unknown): RealmsState | null {
 
 const listeners = new Set<() => void>();
 let current: RealmsState | undefined;
+let storedValue: string | null | undefined;
 
-function read(): RealmsState {
-  return readJson(REALMS_KEY, empty(), parseRealms);
+function notify() {
+  for (const listener of listeners) listener();
+}
+
+// A storage event can still be queued when the user changes realms in this
+// window. Refresh from the last persisted state before mutations, but keep
+// snapshot identity stable and retain the in-memory choice if a write fails.
+function refresh(): RealmsState {
+  let raw: string | null;
+  try {
+    raw = localStorage.getItem(REALMS_KEY);
+  } catch {
+    storedValue = undefined;
+    return (current ??= empty());
+  }
+  if (current && raw === storedValue) return current;
+  storedValue = raw;
+  let next = empty();
+  try {
+    if (raw !== null) next = parseRealms(JSON.parse(raw)) ?? next;
+  } catch {
+    // Preserve the malformed-storage fallback.
+  }
+  if (current && JSON.stringify(current) === JSON.stringify(next)) return current;
+  return (current = next);
+}
+
+function mutationSnapshot(): RealmsState {
+  const previous = current;
+  const next = refresh();
+  if (previous && previous !== next) notify();
+  return current ?? next;
 }
 
 function publish(next: RealmsState) {
   current = next;
-  writeJson(REALMS_KEY, next);
-  for (const listener of listeners) listener();
+  // Do not overwrite a store whose contents could not be read.
+  if (storedValue !== undefined) {
+    try {
+      const raw = JSON.stringify(next);
+      localStorage.setItem(REALMS_KEY, raw);
+      storedValue = raw;
+    } catch {
+      // Keep the choice in memory if storage is full.
+    }
+  }
+  notify();
 }
 
 function onStorage(event: StorageEvent) {
   if (event.key !== REALMS_KEY && event.key !== null) return;
-  current = read();
-  for (const listener of listeners) listener();
+  const previous = current;
+  if (refresh() !== previous) notify();
 }
 
-export const getSnapshot = (): RealmsState => (current ??= read());
+export const getSnapshot = (): RealmsState =>
+  listeners.size === 0 || !current ? refresh() : current;
 
 export function subscribe(listener: () => void): () => void {
-  if (listeners.size === 0 && typeof window !== "undefined") {
-    window.addEventListener("storage", onStorage);
+  if (listeners.size === 0) {
+    if (typeof window !== "undefined") window.addEventListener("storage", onStorage);
+    refresh();
   }
   listeners.add(listener);
   return () => {
@@ -110,7 +150,7 @@ export function selectedRealm(): Realm | null {
 }
 
 export function setSelectedRealm(id: string | null): void {
-  const state = getSnapshot();
+  const state = mutationSnapshot();
   if (id !== null && !state.realms.some((realm) => realm.id === id)) return;
   if (state.selectedRealmId === id) return;
   publish({ ...state, selectedRealmId: id });
@@ -130,7 +170,7 @@ export function assignProjects(
   keys: Iterable<string>,
   realmId: string | null,
 ): RealmAssignment | null {
-  const state = getSnapshot();
+  const state = mutationSnapshot();
   if (realmId !== null && !state.realms.some((realm) => realm.id === realmId)) return null;
   const before = state.projectRealm;
   let after = before;
@@ -148,7 +188,7 @@ export function assignProjects(
 }
 
 export function undoAssignment(assignment: RealmAssignment): void {
-  const state = getSnapshot();
+  const state = mutationSnapshot();
   // A later assignment, deletion or storage event invalidates this snapshot.
   if (state.projectRealm !== assignment.after) return;
   publish({ ...state, projectRealm: assignment.before });
@@ -176,7 +216,7 @@ const slug = (name: string) =>
 export function createRealm(name: string): Realm | null {
   const trimmed = name.trim();
   if (trimmed === "") return null;
-  const state = getSnapshot();
+  const state = mutationSnapshot();
   const base = slug(trimmed) || "realm";
   let id = base;
   for (let n = 2; state.realms.some((realm) => realm.id === id); n++) id = `${base}-${n}`;
@@ -188,7 +228,7 @@ export function createRealm(name: string): Realm | null {
 export function renameRealm(id: string, name: string): boolean {
   const trimmed = name.trim();
   if (trimmed === "") return false;
-  const state = getSnapshot();
+  const state = mutationSnapshot();
   const index = state.realms.findIndex((realm) => realm.id === id);
   if (index < 0) return false;
   if (state.realms[index]!.name === trimmed) return true;
@@ -200,7 +240,7 @@ export function renameRealm(id: string, name: string): boolean {
 /** Default realms stay. Extra ones go, and their projects become unassigned. */
 export function deleteRealm(id: string): boolean {
   if (DEFAULT_IDS.has(id)) return false;
-  const state = getSnapshot();
+  const state = mutationSnapshot();
   if (!state.realms.some((realm) => realm.id === id)) return false;
   const projectRealm = { ...state.projectRealm };
   for (const [key, realmId] of Object.entries(projectRealm)) {
